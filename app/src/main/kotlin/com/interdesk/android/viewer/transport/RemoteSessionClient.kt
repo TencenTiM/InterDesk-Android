@@ -101,7 +101,13 @@ sealed class SessionPhase {
 }
 
 sealed class RemoteSessionTarget {
-    data class Lan(val host: String, val port: Int = 50002) : RemoteSessionTarget()
+    data class Lan(
+        val host: String,
+        val port: Int = 50002,
+        val fallbackDeviceId: String = "",
+        val fallbackPublicId: String = "",
+        val fallbackDisplayName: String = ""
+    ) : RemoteSessionTarget()
     data class WanRelay(val publicId: String, val displayName: String = "") : RemoteSessionTarget()
 
     val hostKey: String
@@ -333,7 +339,10 @@ class RemoteSessionClient(
         port: Int = 50002,
         password: String,
         rememberPassword: Boolean,
-        launchApp: RemoteAppEntry? = null
+        launchApp: RemoteAppEntry? = null,
+        fallbackDeviceId: String = "",
+        fallbackPublicId: String = "",
+        fallbackDisplayName: String = ""
     ) {
         val trimmed = host.trim()
         if (trimmed.isEmpty()) {
@@ -342,7 +351,18 @@ class RemoteSessionClient(
         }
         pendingLaunchApp = launchApp
         didInitialRouteFallback = false
-        startConnect(RemoteSessionTarget.Lan(trimmed, port), password, rememberPassword, useReconnectTicket = false)
+        startConnect(
+            RemoteSessionTarget.Lan(
+                host = trimmed,
+                port = port,
+                fallbackDeviceId = fallbackDeviceId,
+                fallbackPublicId = fallbackPublicId.filter { it.isDigit() },
+                fallbackDisplayName = fallbackDisplayName
+            ),
+            password,
+            rememberPassword,
+            useReconnectTicket = false
+        )
     }
 
     fun connectWan(
@@ -562,7 +582,7 @@ class RemoteSessionClient(
             else -> SessionRouteBadge.LAN_TCP
         }
         val title = when (target) {
-            is RemoteSessionTarget.Lan -> target.host
+            is RemoteSessionTarget.Lan -> target.fallbackDisplayName.ifEmpty { target.host }
             is RemoteSessionTarget.WanRelay -> target.displayName.ifEmpty { target.displayAddress }
         }
 
@@ -973,7 +993,8 @@ class RemoteSessionClient(
             if (!fatalAuth && !isAppInBackground && currentMaterial == null && !didInitialRouteFallback &&
                 target is RemoteSessionTarget.Lan
             ) {
-                val alt = onResolveReconnectTarget?.invoke(target, currentPeerIdentity?.deviceId, true)
+                val peerDevId = currentPeerIdentity?.deviceId?.ifBlank { null } ?: target.fallbackDeviceId.ifBlank { null }
+                val alt = onResolveReconnectTarget?.invoke(target, peerDevId, true)
                 if (alt != null && alt != target) {
                     didInitialRouteFallback = true
                     val hint = when (alt) {
@@ -984,7 +1005,7 @@ class RemoteSessionClient(
                     val fallbackPwd = lastPassword.ifEmpty {
                         trustStore.loadDevicePassword(
                             hostKey = alt.hostKey,
-                            deviceId = currentPeerIdentity?.deviceId.orEmpty(),
+                            deviceId = peerDevId.orEmpty(),
                             publicId = (alt as? RemoteSessionTarget.WanRelay)?.publicId.orEmpty()
                         )
                     }
@@ -1883,12 +1904,18 @@ class RemoteSessionClient(
         purpose: SecureChannelPurpose,
         expectedIdentity: RemoteDeviceCertificateIdentity?
     ): TlsFramedConnection = when (target) {
-        is RemoteSessionTarget.Lan -> TlsFramedConnection.connect(
-            host = target.host,
-            port = if (purpose == SecureChannelPurpose.CONTROL) target.port else purpose.defaultPort,
-            purpose = purpose,
-            expectedIdentity = expectedIdentity
-        )
+        is RemoteSessionTarget.Lan -> {
+            // Fast 3s LAN dial timeout when a WAN fallback route exists so leaving home Wi-Fi fails over rapidly
+            val hasWanFallback = purpose == SecureChannelPurpose.CONTROL &&
+                target.fallbackPublicId.filter { it.isDigit() }.length == 10
+            TlsFramedConnection.connect(
+                host = target.host,
+                port = if (purpose == SecureChannelPurpose.CONTROL) target.port else purpose.defaultPort,
+                purpose = purpose,
+                expectedIdentity = expectedIdentity,
+                timeoutMs = if (hasWanFallback) 3_000 else 10_000
+            )
+        }
         is RemoteSessionTarget.WanRelay -> {
             val relayPurpose = when (purpose) {
                 SecureChannelPurpose.CONTROL -> RelayPurpose.CONTROL
@@ -2389,11 +2416,12 @@ class RemoteSessionClient(
         when (target) {
             is RemoteSessionTarget.Lan -> trustStore.upsertRecentHost(
                 SavedHostEntry(
-                    name = _uiState.value.targetDeviceName.ifEmpty { target.host },
+                    name = _uiState.value.targetDeviceName.ifEmpty { target.fallbackDisplayName.ifEmpty { target.host } },
                     host = target.host,
                     port = target.port,
+                    publicId = target.fallbackPublicId.filter { it.isDigit() },
                     routeKind = HostRouteKind.LAN,
-                    deviceId = deviceId,
+                    deviceId = deviceId.ifBlank { target.fallbackDeviceId },
                     osVersionTag = osVersionTag,
                     hardwareProfile = hardwareProfile,
                     lastConnectedEpochMs = System.currentTimeMillis()

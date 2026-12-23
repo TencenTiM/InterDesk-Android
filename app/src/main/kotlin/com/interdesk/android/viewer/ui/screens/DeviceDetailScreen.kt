@@ -1179,16 +1179,6 @@ private fun MoreToolsSubPage(
             MoreToolRow(Icons.Rounded.Terminal, "终端") {
                 noticeText = "独立远程终端通道规划中，当前可在桌面内使用系统终端。"
             }
-            if (device.hasLanRoute && device.hasWanRoute) {
-                MoreDivider()
-                MoreToolRow(Icons.Rounded.Lan, "通过局域网直连") {
-                    coordinator.connectDevice(device, forceRoute = HostRouteKind.LAN)
-                }
-                MoreDivider()
-                MoreToolRow(Icons.Rounded.Public, if (cloudSession != null) "通过外网连接" else "外网连接（需先登录）") {
-                    coordinator.connectDevice(device, forceRoute = HostRouteKind.WAN_RELAY)
-                }
-            }
         }
 
         MoreGroup(title = "远程电源") {

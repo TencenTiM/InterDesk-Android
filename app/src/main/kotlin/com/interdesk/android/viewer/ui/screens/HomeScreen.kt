@@ -35,19 +35,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LaptopMac
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -80,10 +78,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.interdesk.android.viewer.AppCoordinator
-import com.interdesk.android.viewer.DeviceFilter
 import com.interdesk.android.viewer.MainTab
 import com.interdesk.android.viewer.UnifiedDeviceItem
-import com.interdesk.android.viewer.transport.HostRouteKind
 import com.interdesk.android.viewer.ui.theme.InterDeskAccent
 import com.interdesk.android.viewer.ui.theme.InterDeskBg
 import com.interdesk.android.viewer.ui.theme.InterDeskGreen
@@ -105,7 +101,6 @@ fun HomeScreen(coordinator: AppCoordinator) {
     val lanListening by coordinator.lanDiscovery.isListening.collectAsState()
     val inspectingDeviceId by coordinator.inspectingDeviceId.collectAsState()
 
-    var filter by remember { mutableStateOf(DeviceFilter.ALL) }
     var searchQuery by remember { mutableStateOf("") }
     var showSearch by remember { mutableStateOf(false) }
     var showTopMenu by remember { mutableStateOf(false) }
@@ -132,23 +127,16 @@ fun HomeScreen(coordinator: AppCoordinator) {
             val isDark = LocalInterDeskColors.current.isDark
             val cardBorderColor = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
 
-            val allCount = allDevices.size
-            val lanCount = remember(allDevices) { allDevices.count { it.hasLanRoute || it.isLanOnline } }
-            val wanCount = remember(allDevices) { allDevices.count { it.hasWanRoute || it.isWanOnline } }
-
-            val filtered = remember(allDevices, filter, searchQuery) {
+            val filtered = remember(allDevices, searchQuery) {
                 val q = searchQuery.trim().lowercase()
-                allDevices.filter { dev ->
-                    val matchFilter = when (filter) {
-                        DeviceFilter.ALL -> true
-                        DeviceFilter.LAN -> dev.hasLanRoute || dev.isLanOnline
-                        DeviceFilter.WAN -> dev.hasWanRoute || dev.isWanOnline
-                    }
-                    val matchQuery = q.isEmpty() ||
+                if (q.isEmpty()) {
+                    allDevices
+                } else {
+                    allDevices.filter { dev ->
                         dev.displayName.lowercase().contains(q) ||
-                        dev.lanHost.lowercase().contains(q) ||
-                        dev.publicId.contains(q)
-                    matchFilter && matchQuery
+                            dev.lanHost.lowercase().contains(q) ||
+                            dev.publicId.contains(q)
+                    }
                 }
             }
             val onlineDevices = remember(filtered) { filtered.filter { it.isOnline } }
@@ -159,14 +147,37 @@ fun HomeScreen(coordinator: AppCoordinator) {
                     .fillMaxSize()
                     .background(InterDeskBg)
             ) {
-                // iOS Top Navigation Row: top-right floating filter/actions capsule
+                // Top Navigation Row: compact search + actions menu capsule (no LAN/WAN split)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 16.dp, end = 16.dp, top = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Spacer(modifier = Modifier.weight(1f))
+                    Surface(
+                        onClick = {
+                            showSearch = !showSearch
+                            if (!showSearch) searchQuery = ""
+                        },
+                        shape = CircleShape,
+                        color = if (showSearch) InterDeskAccent.copy(alpha = 0.14f) else InterDeskSurface,
+                        border = BorderStroke(0.7.dp, if (showSearch) InterDeskAccent.copy(alpha = 0.4f) else cardBorderColor),
+                        shadowElevation = if (isDark) 0.dp else 2.dp
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "搜索设备",
+                                tint = if (showSearch) InterDeskAccent else InterDeskTextPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
                     Box {
                         Surface(
                             onClick = { showTopMenu = true },
@@ -175,22 +186,15 @@ fun HomeScreen(coordinator: AppCoordinator) {
                             border = BorderStroke(0.7.dp, cardBorderColor),
                             shadowElevation = if (isDark) 0.dp else 2.dp
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = filterIcon(filter),
-                                    contentDescription = null,
+                                    imageVector = Icons.Rounded.MoreHoriz,
+                                    contentDescription = "更多操作",
                                     tint = InterDeskTextPrimary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = filter.menuTitle,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = InterDeskTextPrimary
+                                    modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
@@ -201,42 +205,6 @@ fun HomeScreen(coordinator: AppCoordinator) {
                             containerColor = InterDeskSurface,
                             shape = RoundedCornerShape(14.dp)
                         ) {
-                            DeviceFilter.entries.forEach { cat ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = cat.menuTitle,
-                                            fontSize = 14.sp,
-                                            fontWeight = if (filter == cat) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = if (filter == cat) InterDeskAccent else InterDeskTextPrimary
-                                        )
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = if (filter == cat) Icons.Rounded.Check else filterIcon(cat),
-                                            contentDescription = null,
-                                            tint = if (filter == cat) InterDeskAccent else InterDeskTextSecondary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    },
-                                    onClick = {
-                                        filter = cat
-                                        showTopMenu = false
-                                    }
-                                )
-                            }
-                            HorizontalDivider(color = InterDeskSurfaceElevated)
-                            DropdownMenuItem(
-                                text = { Text(if (showSearch) "隐藏搜索" else "搜索设备", fontSize = 14.sp, color = InterDeskTextPrimary) },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.Search, contentDescription = null, tint = InterDeskTextSecondary, modifier = Modifier.size(18.dp))
-                                },
-                                onClick = {
-                                    showSearch = !showSearch
-                                    if (!showSearch) searchQuery = ""
-                                    showTopMenu = false
-                                }
-                            )
                             DropdownMenuItem(
                                 text = { Text("手动发起连接", fontSize = 14.sp, color = InterDeskTextPrimary) },
                                 leadingIcon = {
@@ -248,7 +216,7 @@ fun HomeScreen(coordinator: AppCoordinator) {
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("刷新在线状态与外网目录", fontSize = 14.sp, color = InterDeskTextPrimary) },
+                                text = { Text("刷新设备在线状态", fontSize = 14.sp, color = InterDeskTextPrimary) },
                                 leadingIcon = {
                                     Icon(Icons.Rounded.Refresh, contentDescription = null, tint = InterDeskTextSecondary, modifier = Modifier.size(18.dp))
                                 },
@@ -257,6 +225,7 @@ fun HomeScreen(coordinator: AppCoordinator) {
                                     coordinator.refreshAllDevices()
                                 }
                             )
+                            HorizontalDivider(color = InterDeskSurfaceElevated)
                             DropdownMenuItem(
                                 text = {
                                     val labelText = cloudSession?.user?.let { "云端账号 (${it.effectiveDisplayName})" } ?: "云端账号 (未登录)"
@@ -281,7 +250,7 @@ fun HomeScreen(coordinator: AppCoordinator) {
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-0.5).sp,
                     color = InterDeskTextPrimary,
-                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 12.dp)
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 8.dp)
                 )
 
                 // Optional Search Bar
@@ -316,32 +285,7 @@ fun HomeScreen(coordinator: AppCoordinator) {
                     )
                 }
 
-                // 3 Equal-Width iOS Category Filter Pills (全部 N | 局域网 N | 外网 N)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val counts = mapOf(
-                        DeviceFilter.ALL to allCount,
-                        DeviceFilter.LAN to lanCount,
-                        DeviceFilter.WAN to wanCount
-                    )
-                    DeviceFilter.entries.forEach { cat ->
-                        CategoryFilterPill(
-                            filter = cat,
-                            count = counts[cat] ?: 0,
-                            selected = filter == cat,
-                            borderColor = cardBorderColor,
-                            onClick = { filter = cat },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                // Pull-to-refresh Device List
+                // Pull-to-refresh Unified Device List (LAN + WAN merged seamlessly)
                 PullToRefreshBox(
                     isRefreshing = isRefreshing,
                     onRefresh = { coordinator.refreshAllDevices() },
@@ -355,7 +299,7 @@ fun HomeScreen(coordinator: AppCoordinator) {
                     } else {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 100.dp),
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 100.dp),
                             verticalArrangement = Arrangement.spacedBy(11.dp)
                         ) {
                             if (onlineDevices.isNotEmpty()) {
@@ -370,17 +314,9 @@ fun HomeScreen(coordinator: AppCoordinator) {
                                     items(onlineDevices, key = { "on_${it.id}" }) { item ->
                                         DeviceCard(
                                             item = item,
-                                            activeFilter = filter,
                                             isDark = isDark,
                                             borderColor = cardBorderColor,
-                                            onConnectClick = {
-                                                val forceRoute = if (filter == DeviceFilter.WAN && item.hasWanRoute) {
-                                                    HostRouteKind.WAN_RELAY
-                                                } else {
-                                                    null
-                                                }
-                                                coordinator.connectDevice(item, forceRoute = forceRoute)
-                                            },
+                                            onConnectClick = { coordinator.connectDevice(item) },
                                             onDetailClick = { coordinator.openDeviceDetail(item.id) },
                                             modifier = Modifier.animateItem()
                                         )
@@ -401,17 +337,9 @@ fun HomeScreen(coordinator: AppCoordinator) {
                                     items(offlineDevices, key = { "off_${it.id}" }) { item ->
                                         DeviceCard(
                                             item = item,
-                                            activeFilter = filter,
                                             isDark = isDark,
                                             borderColor = cardBorderColor,
-                                            onConnectClick = {
-                                                val forceRoute = if (filter == DeviceFilter.WAN && item.hasWanRoute) {
-                                                    HostRouteKind.WAN_RELAY
-                                                } else {
-                                                    null
-                                                }
-                                                coordinator.connectDevice(item, forceRoute = forceRoute)
-                                            },
+                                            onConnectClick = { coordinator.connectDevice(item) },
                                             onDetailClick = { coordinator.openDeviceDetail(item.id) },
                                             modifier = Modifier.animateItem()
                                         )
@@ -425,87 +353,6 @@ fun HomeScreen(coordinator: AppCoordinator) {
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-private fun filterIcon(filter: DeviceFilter): ImageVector = when (filter) {
-    DeviceFilter.ALL -> Icons.Rounded.GridView
-    DeviceFilter.LAN -> Icons.Rounded.Wifi
-    DeviceFilter.WAN -> Icons.Rounded.Language
-}
-
-@Composable
-private fun CategoryFilterPill(
-    filter: DeviceFilter,
-    count: Int,
-    selected: Boolean,
-    borderColor: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val bgColor by animateColorAsState(
-        targetValue = if (selected) InterDeskAccent else InterDeskSurface,
-        animationSpec = tween(180),
-        label = "filterBg"
-    )
-    val contentColor by animateColorAsState(
-        targetValue = if (selected) Color.White else InterDeskTextSecondary,
-        animationSpec = tween(180),
-        label = "filterFg"
-    )
-    val badgeBg = if (selected) Color.White.copy(alpha = 0.22f) else InterDeskTextPrimary.copy(alpha = 0.08f)
-
-    Surface(
-        modifier = modifier
-            .height(38.dp)
-            .bouncyPressScale(interaction, pressedScale = 0.96f),
-        shape = RoundedCornerShape(11.dp),
-        color = bgColor,
-        border = if (selected) null else BorderStroke(0.7.dp, borderColor),
-        onClick = onClick,
-        interactionSource = interaction
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
-        ) {
-            Icon(
-                imageVector = filterIcon(filter),
-                contentDescription = null,
-                tint = contentColor,
-                modifier = Modifier.size(13.dp)
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            Text(
-                text = filter.title,
-                fontSize = 13.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = contentColor,
-                maxLines = 1,
-                softWrap = false
-            )
-            Spacer(modifier = Modifier.width(5.dp))
-            Box(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(badgeBg)
-                    .padding(horizontal = 5.5.dp, vertical = 1.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "$count",
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = contentColor,
-                    maxLines = 1,
-                    softWrap = false
-                )
             }
         }
     }
@@ -555,7 +402,6 @@ private fun SectionHeader(
 @Composable
 private fun DeviceCard(
     item: UnifiedDeviceItem,
-    activeFilter: DeviceFilter,
     isDark: Boolean,
     borderColor: Color,
     onConnectClick: () -> Unit,
@@ -573,10 +419,7 @@ private fun DeviceCard(
         lowerOs.contains("iphone") || lowerOs.contains("ipad") ||
         lowerOs.contains("sm-") || lowerOs.contains("pixel")
 
-    val subtitleText = when (activeFilter) {
-        DeviceFilter.WAN -> item.formattedPublicId.ifEmpty { item.lanHost }
-        DeviceFilter.LAN, DeviceFilter.ALL -> item.lanHost.ifEmpty { item.formattedPublicId }
-    }
+    val subtitleText = item.formattedPublicId.ifEmpty { item.effectiveOsVersion.ifBlank { item.lanHost } }
 
     val isLanPrimary = item.isLanOnline || (item.hasLanRoute && !item.isWanOnline)
     val routePillText = if (isLanPrimary) "局域网" else "外网"
@@ -739,7 +582,7 @@ private fun DeviceCard(
                             )
                         }
 
-                        if (activeFilter == DeviceFilter.ALL) {
+                        if (item.isOnline) {
                             Box(
                                 modifier = Modifier
                                     .clip(CircleShape)

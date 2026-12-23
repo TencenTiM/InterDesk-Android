@@ -251,7 +251,7 @@ class TrustStore(context: Context) {
     fun loadRecentHosts(): List<SavedHostEntry> = synchronized(lock) {
         val raw = prefs.getString(KEY_RECENT_HOSTS, null) ?: return@synchronized emptyList()
         val entries = runCatching { json.decodeFromString<List<SavedHostEntry>>(raw) }.getOrDefault(emptyList())
-        entries.sortedWith(
+        deduplicateSavedHosts(entries).sortedWith(
             compareByDescending<SavedHostEntry> { it.isFavorite }
                 .thenByDescending { it.lastConnectedEpochMs }
         )
@@ -259,46 +259,57 @@ class TrustStore(context: Context) {
 
     fun upsertRecentHost(entry: SavedHostEntry) = synchronized(lock) {
         val hosts = loadRecentHosts().toMutableList()
-        var merged = entry
-        val matches = hosts.filter { isSameDevice(it, entry) }
-        for (existing in matches) {
-            // Preserve previously known LAN host without overriding a newer WAN routeKind
-            if (merged.host.isEmpty() && existing.host.isNotEmpty()) {
-                merged = merged.copy(host = existing.host, port = existing.port)
-            }
-            if (merged.publicId.isEmpty() && existing.publicId.isNotEmpty()) {
-                merged = merged.copy(publicId = existing.publicId)
-            }
-            if (merged.deviceId.isEmpty() && existing.deviceId.isNotEmpty()) {
-                merged = merged.copy(deviceId = existing.deviceId)
-            }
-            if (merged.osVersionTag.isEmpty() && existing.osVersionTag.isNotEmpty()) {
-                merged = merged.copy(osVersionTag = existing.osVersionTag)
-            }
-            val mergedHw = merged.hardwareProfile?.merging(existing.hardwareProfile) ?: existing.hardwareProfile
-            if (mergedHw != null && !mergedHw.isEmpty) {
-                merged = merged.copy(hardwareProfile = mergedHw)
-            }
-            if (existing.isFavorite) {
-                merged = merged.copy(isFavorite = true)
-            }
-        }
-        hosts.removeAll { isSameDevice(it, entry) }
-        hosts.add(0, merged)
-        saveRecentHostsInternal(hosts.take(64))
+        val deduped = deduplicateSavedHosts(listOf(entry) + hosts)
+        saveRecentHostsInternal(deduped.take(64))
     }
 
     fun updateHost(updated: SavedHostEntry) = synchronized(lock) {
         val hosts = loadRecentHosts().toMutableList()
-        val idx = hosts.indexOfFirst { it.id == updated.id || isSameDevice(it, updated) }
-        if (idx >= 0) {
-            val prev = hosts[idx]
-            val mergedHw = updated.hardwareProfile?.merging(prev.hardwareProfile) ?: prev.hardwareProfile
-            hosts[idx] = updated.copy(hardwareProfile = mergedHw)
+        val matching = hosts.filter { it.id == updated.id || isSameDevice(it, updated) }
+        val merged = if (matching.isNotEmpty()) {
+            matching.fold(updated) { acc, prev -> mergeSavedEntry(primary = acc, secondary = prev) }
         } else {
-            hosts.add(0, updated)
+            updated
         }
+        hosts.removeAll { it.id == updated.id || isSameDevice(it, updated) }
+        hosts.add(0, merged)
         saveRecentHostsInternal(hosts)
+    }
+
+    private fun deduplicateSavedHosts(entries: List<SavedHostEntry>): List<SavedHostEntry> {
+        val out = ArrayList<SavedHostEntry>()
+        for (entry in entries) {
+            val matchIndices = out.indices.filter { isSameDevice(out[it], entry) }
+            if (matchIndices.isEmpty()) {
+                out.add(entry)
+            } else {
+                var merged = entry
+                for (i in matchIndices) {
+                    merged = mergeSavedEntry(primary = merged, secondary = out[i])
+                }
+                val firstIdx = matchIndices.first()
+                for (i in matchIndices.asReversed()) {
+                    out.removeAt(i)
+                }
+                out.add(firstIdx, merged)
+            }
+        }
+        return out
+    }
+
+    private fun mergeSavedEntry(primary: SavedHostEntry, secondary: SavedHostEntry): SavedHostEntry {
+        val mergedHw = primary.hardwareProfile?.merging(secondary.hardwareProfile) ?: secondary.hardwareProfile
+        return primary.copy(
+            name = primary.name.ifBlank { secondary.name },
+            host = primary.host.ifBlank { secondary.host },
+            port = if (primary.host.isNotBlank()) primary.port else secondary.port,
+            publicId = primary.publicId.filter { it.isDigit() }.ifEmpty { secondary.publicId.filter { it.isDigit() } },
+            deviceId = primary.deviceId.ifBlank { secondary.deviceId },
+            osVersionTag = primary.osVersionTag.ifBlank { secondary.osVersionTag },
+            hardwareProfile = if (mergedHw != null && !mergedHw.isEmpty) mergedHw else null,
+            isFavorite = primary.isFavorite || secondary.isFavorite,
+            lastConnectedEpochMs = maxOf(primary.lastConnectedEpochMs, secondary.lastConnectedEpochMs)
+        )
     }
 
     fun removeHost(id: String) = synchronized(lock) {
@@ -318,10 +329,15 @@ class TrustStore(context: Context) {
 
     private fun isSameDevice(a: SavedHostEntry, b: SavedHostEntry): Boolean {
         if (a.id.equals(b.id, ignoreCase = true)) return true
-        if (a.deviceId.isNotEmpty() && a.deviceId.equals(b.deviceId, ignoreCase = true)) return true
+        if (a.deviceId.isNotEmpty() && b.deviceId.isNotEmpty() && a.deviceId.equals(b.deviceId, ignoreCase = true)) return true
         val pubA = a.publicId.filter { it.isDigit() }
         val pubB = b.publicId.filter { it.isDigit() }
-        if (pubA.isNotEmpty() && pubA == pubB) return true
+        if (pubA.length == 10 && pubA == pubB) return true
+        if (a.host.isNotBlank() && a.host.equals(b.host, ignoreCase = true) && a.port == b.port) {
+            val conflictDev = a.deviceId.isNotEmpty() && b.deviceId.isNotEmpty() && !a.deviceId.equals(b.deviceId, ignoreCase = true)
+            val conflictPub = pubA.length == 10 && pubB.length == 10 && pubA != pubB
+            if (!conflictDev && !conflictPub) return true
+        }
         return false
     }
 

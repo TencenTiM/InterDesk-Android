@@ -265,21 +265,38 @@ class AppCoordinator private constructor(context: Context) {
         if (markFailed) {
             lanDiscovery.markAddressFailed(lastTarget.host)
         }
+        val effectiveDevId = peerDeviceId?.ifBlank { null } ?: lastTarget.fallbackDeviceId.ifBlank { null }
+        val fallbackPub = lastTarget.fallbackPublicId.filter { it.isDigit() }
         val devices = unifiedDevices.value
         val matched = devices.firstOrNull { item ->
-            (!peerDeviceId.isNullOrBlank() && item.deviceId.equals(peerDeviceId, ignoreCase = true)) ||
+            (!effectiveDevId.isNullOrBlank() && item.deviceId.equals(effectiveDevId, ignoreCase = true)) ||
+                (fallbackPub.length == 10 && item.publicId.filter { it.isDigit() } == fallbackPub) ||
                 (item.lanHost.equals(lastTarget.host, ignoreCase = true) && item.lanPort == lastTarget.port)
-        } ?: return lastTarget
-
-        val lanStillFresh = matched.isLanOnline && matched.hasLanRoute &&
-            (!markFailed || !matched.lanHost.equals(lastTarget.host, ignoreCase = true))
-        if (lanStillFresh) {
-            return com.interdesk.android.viewer.transport.RemoteSessionTarget.Lan(matched.lanHost, matched.lanPort)
         }
-        if (matched.hasWanRoute && cloudAccount.isSignedIn && (matched.isWanOnline || wanRegistry.state.value.isOnline)) {
+
+        if (matched != null) {
+            val lanStillFresh = matched.isLanOnline && matched.hasLanRoute &&
+                (!markFailed || !matched.lanHost.equals(lastTarget.host, ignoreCase = true))
+            if (lanStillFresh) {
+                return com.interdesk.android.viewer.transport.RemoteSessionTarget.Lan(
+                    host = matched.lanHost,
+                    port = matched.lanPort,
+                    fallbackDeviceId = matched.deviceId,
+                    fallbackPublicId = matched.publicId,
+                    fallbackDisplayName = matched.displayName
+                )
+            }
+            if (matched.hasWanRoute && cloudAccount.isSignedIn && (matched.isWanOnline || wanRegistry.state.value.isOnline)) {
+                return com.interdesk.android.viewer.transport.RemoteSessionTarget.WanRelay(
+                    publicId = matched.publicId,
+                    displayName = matched.displayName
+                )
+            }
+        }
+        if (fallbackPub.length == 10 && cloudAccount.isSignedIn) {
             return com.interdesk.android.viewer.transport.RemoteSessionTarget.WanRelay(
-                publicId = matched.publicId,
-                displayName = matched.displayName
+                publicId = fallbackPub,
+                displayName = lastTarget.fallbackDisplayName
             )
         }
         return lastTarget
@@ -549,13 +566,16 @@ class AppCoordinator private constructor(context: Context) {
                 publicId = item.publicId
             )
             connectLan(
-                item.lanHost,
-                item.lanPort,
-                savedPwd,
+                host = item.lanHost,
+                port = item.lanPort,
+                password = savedPwd,
                 rememberPassword = true,
                 viewOnly = viewOnly,
                 openFileTransfer = openFileTransfer,
-                launchApp = launchApp
+                launchApp = launchApp,
+                fallbackDeviceId = item.deviceId,
+                fallbackPublicId = if (cloudAccount.isSignedIn) item.publicId else "",
+                fallbackDisplayName = item.displayName
             )
         } else if (item.hasWanRoute) {
             val savedPwd = trustStore.loadDevicePassword(
@@ -582,13 +602,25 @@ class AppCoordinator private constructor(context: Context) {
         rememberPassword: Boolean,
         viewOnly: Boolean = false,
         openFileTransfer: Boolean = false,
-        launchApp: RemoteAppEntry? = null
+        launchApp: RemoteAppEntry? = null,
+        fallbackDeviceId: String = "",
+        fallbackPublicId: String = "",
+        fallbackDisplayName: String = ""
     ) {
         _isViewOnlySession.value = viewOnly
         session.setViewOnlyCursorMode(viewOnly)
         _pendingOpenFileTransfer.value = openFileTransfer
         _inRemoteSession.value = true
-        session.connectLan(host.trim(), port, password, rememberPassword, launchApp = launchApp)
+        session.connectLan(
+            host = host.trim(),
+            port = port,
+            password = password,
+            rememberPassword = rememberPassword,
+            launchApp = launchApp,
+            fallbackDeviceId = fallbackDeviceId,
+            fallbackPublicId = fallbackPublicId,
+            fallbackDisplayName = fallbackDisplayName
+        )
     }
 
     fun connectWan(
@@ -733,20 +765,139 @@ class AppCoordinator private constructor(context: Context) {
         val localPublicId = preferences.current.internetSettings.assignedPublicId.filter { it.isDigit() }
         val result = ArrayList<UnifiedDeviceItem>()
 
-        fun findMatchIndex(deviceId: String, publicId: String, lanHost: String, lanPort: Int): Int {
-            val normPub = publicId.filter { it.isDigit() }
-            return result.indexOfFirst { cur ->
-                (deviceId.isNotEmpty() && cur.deviceId.equals(deviceId, ignoreCase = true)) ||
-                    (normPub.length == 10 && cur.publicId.filter { it.isDigit() } == normPub) ||
-                    (lanHost.isNotEmpty() && cur.lanHost.equals(lanHost, ignoreCase = true) && cur.lanPort == lanPort)
-            }
+        fun isGenericAddressName(raw: String): Boolean {
+            val t = raw.trim()
+            if (t.isEmpty()) return true
+            val digits = t.filter { it.isDigit() }
+            if (digits.length == 10 && t.all { it.isDigit() || it == ' ' || it == '-' }) return true
+            if (t.contains(':')) return true
+            val parts = t.split('.')
+            if (parts.size == 4 && parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } }) return true
+            return false
         }
 
-        // 1. Saved / Recent hosts
+        fun itemsRepresentSameDevice(a: UnifiedDeviceItem, b: UnifiedDeviceItem): Boolean {
+            val devA = a.deviceId.trim()
+            val devB = b.deviceId.trim()
+            val pubA = a.publicId.filter { it.isDigit() }
+            val pubB = b.publicId.filter { it.isDigit() }
+            val devConflict = devA.isNotEmpty() && devB.isNotEmpty() && !devA.equals(devB, ignoreCase = true)
+            val pubConflict = pubA.length == 10 && pubB.length == 10 && pubA != pubB
+            if (devConflict || pubConflict) return false
+
+            if (devA.isNotEmpty() && devB.isNotEmpty() && devA.equals(devB, ignoreCase = true)) return true
+            if (pubA.length == 10 && pubA == pubB) return true
+            if (a.lanHost.isNotEmpty() && a.lanHost.equals(b.lanHost, ignoreCase = true) && a.lanPort == b.lanPort) {
+                return true
+            }
+
+            // Bridge LAN-only (deviceId + hostname) and WAN-only (publicId + hostname) entries when
+            // cloudBound hasn't linked them yet, preventing duplicate cards for the same PC.
+            val nameA = a.displayName.trim()
+            val nameB = b.displayName.trim()
+            val complementaryRoutes = (a.hasLanRoute && !a.hasWanRoute && b.hasWanRoute && !b.hasLanRoute) ||
+                (b.hasLanRoute && !b.hasWanRoute && a.hasWanRoute && !a.hasLanRoute)
+            if (complementaryRoutes && !isGenericAddressName(nameA) && !isGenericAddressName(nameB) &&
+                nameA.equals(nameB, ignoreCase = true)
+            ) {
+                return true
+            }
+            return false
+        }
+
+        fun stableItemId(deviceId: String, publicId: String, lanHost: String, lanPort: Int, fallback: String): String {
+            val dev = deviceId.trim().lowercase()
+            if (dev.isNotEmpty()) return "dev:$dev"
+            val pub = publicId.filter { it.isDigit() }
+            if (pub.length == 10) return "wan:$pub"
+            if (lanHost.isNotBlank()) return "lan:${lanHost.trim().lowercase()}:$lanPort"
+            return fallback
+        }
+
+        fun combineItems(existing: UnifiedDeviceItem, incoming: UnifiedDeviceItem, preferIncomingName: Boolean = false): UnifiedDeviceItem {
+            val mergedDevId = existing.deviceId.ifBlank { incoming.deviceId }
+            val mergedPub = existing.publicId.filter { it.isDigit() }.ifEmpty { incoming.publicId.filter { it.isDigit() } }
+            val useIncomingLan = incoming.isLanOnline || (existing.lanHost.isBlank() && incoming.lanHost.isNotBlank())
+            val mergedLanHost = if (useIncomingLan && incoming.lanHost.isNotBlank()) incoming.lanHost else existing.lanHost
+            val mergedLanPort = if (useIncomingLan && incoming.lanHost.isNotBlank()) incoming.lanPort else existing.lanPort
+            val mergedName = when {
+                preferIncomingName && incoming.displayName.isNotBlank() -> incoming.displayName
+                !isGenericAddressName(existing.displayName) -> existing.displayName
+                incoming.displayName.isNotBlank() -> incoming.displayName
+                else -> existing.displayName
+            }
+            val mergedHw = incoming.hardwareProfile?.merging(existing.hardwareProfile) ?: existing.hardwareProfile
+            val mergedWallpaper = incoming.wallpaper ?: existing.wallpaper ?: wallpapers[mergedPub]
+            return UnifiedDeviceItem(
+                id = stableItemId(mergedDevId, mergedPub, mergedLanHost, mergedLanPort, existing.id),
+                displayName = mergedName,
+                lanHost = mergedLanHost,
+                lanPort = mergedLanPort,
+                publicId = mergedPub,
+                deviceId = mergedDevId,
+                osVersionTag = incoming.osVersionTag.ifBlank { existing.osVersionTag },
+                hardwareProfile = mergedHw,
+                isLanOnline = existing.isLanOnline || incoming.isLanOnline,
+                isWanOnline = existing.isWanOnline || incoming.isWanOnline,
+                isFavorite = existing.isFavorite || incoming.isFavorite,
+                isCloudBound = existing.isCloudBound || incoming.isCloudBound,
+                savedHostId = existing.savedHostId ?: incoming.savedHostId,
+                lastConnectedEpochMs = maxOf(existing.lastConnectedEpochMs, incoming.lastConnectedEpochMs),
+                wallpaper = mergedWallpaper
+            )
+        }
+
+        fun mergeIntoResult(incoming: UnifiedDeviceItem, preferIncomingName: Boolean = false) {
+            val matchedIndices = result.indices.filter { itemsRepresentSameDevice(result[it], incoming) }
+            if (matchedIndices.isEmpty()) {
+                result.add(
+                    incoming.copy(
+                        id = stableItemId(incoming.deviceId, incoming.publicId, incoming.lanHost, incoming.lanPort, incoming.id)
+                    )
+                )
+                return
+            }
+            // Transitive union: coalesce ALL matching entries + incoming into ONE single UnifiedDeviceItem
+            var combined = result[matchedIndices.first()]
+            for (i in 1 until matchedIndices.size) {
+                combined = combineItems(combined, result[matchedIndices[i]], preferIncomingName = false)
+            }
+            combined = combineItems(combined, incoming, preferIncomingName = preferIncomingName)
+            val firstIdx = matchedIndices.first()
+            for (i in matchedIndices.asReversed()) {
+                result.removeAt(i)
+            }
+            result.add(firstIdx, combined)
+        }
+
+        // 1. Cloud Account Bound Devices FIRST (carries the authoritative deviceId <-> publicId bridge + alias)
+        for (cloud in cloudBound) {
+            if (cloud.deviceId.equals(localDeviceId, ignoreCase = true)) continue
+            val normPub = cloud.publicId.filter { it.isDigit() }
+            if (normPub.isNotEmpty() && normPub == localPublicId) continue
+            mergeIntoResult(
+                UnifiedDeviceItem(
+                    id = "dev:${cloud.deviceId.lowercase()}",
+                    displayName = cloud.effectiveDisplayName,
+                    publicId = normPub,
+                    deviceId = cloud.deviceId,
+                    osVersionTag = cloud.osVersionTag.orEmpty(),
+                    hardwareProfile = cloud.effectiveHardwareProfile,
+                    isWanOnline = cloud.online,
+                    isCloudBound = true,
+                    wallpaper = wallpapers[normPub]
+                ),
+                preferIncomingName = cloud.trimmedAlias.isNotEmpty()
+            )
+        }
+
+        // 2. Saved / Recent hosts (deduplicated transitively into existing entries)
         for (saved in savedHosts) {
             val normPub = saved.publicId.filter { it.isDigit() }
+            if (saved.deviceId.equals(localDeviceId, ignoreCase = true)) continue
+            if (normPub.isNotEmpty() && normPub == localPublicId) continue
             val lanReachable = saved.host.isNotBlank() && saved.id in reachableSavedIds
-            result.add(
+            mergeIntoResult(
                 UnifiedDeviceItem(
                     id = saved.id,
                     displayName = saved.name.ifBlank { saved.host.ifBlank { normPub } },
@@ -766,99 +917,36 @@ class AppCoordinator private constructor(context: Context) {
             )
         }
 
-        // 2. Live UDP 50000 LAN broadcasts
+        // 3. Live UDP 50000 LAN broadcasts (always wins LAN IP freshness & sets isLanOnline = true)
         for (lan in lanDevices) {
             if (lan.deviceId.equals(localDeviceId, ignoreCase = true)) continue
-            val idx = findMatchIndex(lan.deviceId, "", lan.address, 50002)
-            if (idx >= 0) {
-                val cur = result[idx]
-                result[idx] = cur.copy(
-                    displayName = cur.displayName.ifBlank { lan.deviceName },
+            mergeIntoResult(
+                UnifiedDeviceItem(
+                    id = "lan:${lan.id}",
+                    displayName = lan.deviceName.ifBlank { lan.address },
                     lanHost = lan.address,
                     lanPort = 50002,
-                    deviceId = cur.deviceId.ifEmpty { lan.deviceId },
-                    osVersionTag = lan.osVersionTag.ifEmpty { cur.osVersionTag },
+                    deviceId = lan.deviceId,
+                    osVersionTag = lan.osVersionTag,
                     isLanOnline = true
                 )
-            } else {
-                result.add(
-                    UnifiedDeviceItem(
-                        id = "lan:${lan.id}",
-                        displayName = lan.deviceName.ifBlank { lan.address },
-                        lanHost = lan.address,
-                        lanPort = 50002,
-                        deviceId = lan.deviceId,
-                        osVersionTag = lan.osVersionTag,
-                        isLanOnline = true
-                    )
-                )
-            }
+            )
         }
 
-        // 3. Online WAN Directory (TCP 39720)
+        // 4. Online WAN Directory (TCP 39720) — merges into the exact same card as LAN/Cloud
         for (wan in wanOnline) {
             val normPub = wan.publicId.filter { it.isDigit() }
             if (normPub.isEmpty() || normPub == localPublicId) continue
-            val idx = findMatchIndex("", normPub, "", 50002)
-            if (idx >= 0) {
-                val cur = result[idx]
-                result[idx] = cur.copy(
-                    displayName = cur.displayName.ifBlank { wan.deviceName },
+            mergeIntoResult(
+                UnifiedDeviceItem(
+                    id = "wan:$normPub",
+                    displayName = wan.deviceName.ifBlank { InternetServiceSettings.formatPublicId(normPub) },
                     publicId = normPub,
-                    osVersionTag = wan.osVersionTag.ifEmpty { cur.osVersionTag },
+                    osVersionTag = wan.osVersionTag,
                     isWanOnline = true,
-                    wallpaper = wallpapers[normPub] ?: cur.wallpaper
+                    wallpaper = wallpapers[normPub]
                 )
-            } else {
-                result.add(
-                    UnifiedDeviceItem(
-                        id = "wan:$normPub",
-                        displayName = wan.deviceName.ifBlank { InternetServiceSettings.formatPublicId(normPub) },
-                        publicId = normPub,
-                        osVersionTag = wan.osVersionTag,
-                        isWanOnline = true,
-                        wallpaper = wallpapers[normPub]
-                    )
-                )
-            }
-        }
-
-        // 4. Cloud Account Bound Devices
-        for (cloud in cloudBound) {
-            if (cloud.deviceId.equals(localDeviceId, ignoreCase = true)) continue
-            val normPub = cloud.publicId.filter { it.isDigit() }
-            if (normPub.isNotEmpty() && normPub == localPublicId) continue
-            val cloudHw = cloud.effectiveHardwareProfile
-            val idx = findMatchIndex(cloud.deviceId, normPub, "", 50002)
-            if (idx >= 0) {
-                val cur = result[idx]
-                val preferredName = if (cloud.trimmedAlias.isNotEmpty()) cloud.trimmedAlias else cur.displayName.ifBlank { cloud.effectiveDisplayName }
-                val mergedHw = cloudHw?.merging(cur.hardwareProfile) ?: cur.hardwareProfile
-                result[idx] = cur.copy(
-                    displayName = preferredName,
-                    publicId = normPub.ifEmpty { cur.publicId },
-                    deviceId = cur.deviceId.ifEmpty { cloud.deviceId },
-                    osVersionTag = cloud.osVersionTag?.ifEmpty { cur.osVersionTag } ?: cur.osVersionTag,
-                    hardwareProfile = mergedHw,
-                    isWanOnline = cur.isWanOnline || cloud.online,
-                    isCloudBound = true,
-                    wallpaper = wallpapers[normPub] ?: cur.wallpaper
-                )
-            } else {
-                result.add(
-                    UnifiedDeviceItem(
-                        id = "cloud:${cloud.deviceId}",
-                        displayName = cloud.effectiveDisplayName,
-                        publicId = normPub,
-                        deviceId = cloud.deviceId,
-                        osVersionTag = cloud.osVersionTag.orEmpty(),
-                        hardwareProfile = cloudHw,
-                        isWanOnline = cloud.online,
-                        isCloudBound = true,
-                        wallpaper = wallpapers[normPub]
-                    )
-                )
-            }
+            )
         }
 
         return result.sortedWith(
