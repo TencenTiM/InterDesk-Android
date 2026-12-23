@@ -44,6 +44,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.interdesk.android.viewer.transport.AppAppearanceMode
 import com.interdesk.android.viewer.transport.ScreenOrientationPreference
 import com.interdesk.android.viewer.transport.SessionPhase
+import com.interdesk.android.viewer.ui.components.AppUpdateDialogHost
 import com.interdesk.android.viewer.ui.components.LiquidGlassMenuController
 import com.interdesk.android.viewer.ui.components.LiquidGlassMenuHost
 import com.interdesk.android.viewer.ui.components.LiquidGlassTabBar
@@ -308,6 +309,9 @@ private fun InterDeskAppRoot(
                         backdropLayer = backdropLayer,
                         isDarkTheme = isDarkTheme
                     )
+
+                    // GitHub Releases Update Dialog (shown only outside active remote sessions)
+                    AppUpdateDialogHost(coordinator = coordinator)
                 }
             }
         }

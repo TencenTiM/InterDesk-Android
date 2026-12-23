@@ -6,6 +6,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import com.interdesk.android.viewer.transport.AppPreferences
+import com.interdesk.android.viewer.transport.AppUpdateManager
 import com.interdesk.android.viewer.transport.CloudAccountClient
 import com.interdesk.android.viewer.transport.DeviceWallpaperStore
 import com.interdesk.android.viewer.transport.DiscoveredLanDevice
@@ -117,6 +118,7 @@ class AppCoordinator private constructor(context: Context) {
     val wanRegistry = InternetRegistryClient(preferences, trustStore, wallpaperStore)
     val cloudAccount = CloudAccountClient(preferences, trustStore)
     val session = RemoteSessionClient(appContext, preferences, trustStore, wanRegistry)
+    val updater = AppUpdateManager(appContext, preferences)
 
     private val _selectedTab = MutableStateFlow(MainTab.DEVICES)
     val selectedTab: StateFlow<MainTab> = _selectedTab.asStateFlow()
@@ -191,6 +193,12 @@ class AppCoordinator private constructor(context: Context) {
             wanRegistry.stop()
         }
         registerNetworkChangeMonitor()
+        if (preferences.current.autoCheckUpdates) {
+            scope.launch {
+                delay(2_500L)
+                updater.checkForUpdates(manual = false)
+            }
+        }
     }
 
     private fun registerNetworkChangeMonitor() {
@@ -645,6 +653,7 @@ class AppCoordinator private constructor(context: Context) {
             wanRegistry.stop()
         }
         session.onAppForegrounded()
+        updater.onForegroundResume()
     }
 
     fun onAppBackground() {

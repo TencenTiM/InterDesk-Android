@@ -216,6 +216,8 @@ data class PreferencesSnapshot(
     val gamepadPassthroughEnabled: Boolean = true,
     val rustQuicEnabled: Boolean = true,
     val macHostMapsControlToCommand: Boolean = true,
+    val autoCheckUpdates: Boolean = true,
+    val ignoredUpdateTag: String = "",
     val customShortcuts: List<CustomShortcutItem> = CustomShortcutItem.defaultItems()
 )
 
@@ -278,6 +280,8 @@ class AppPreferences(context: Context) {
             gamepadPassthroughEnabled = prefs.getBoolean(KEY_GAMEPAD, true),
             rustQuicEnabled = prefs.getBoolean(KEY_RUST_QUIC, true),
             macHostMapsControlToCommand = prefs.getBoolean(KEY_MAC_CTRL_TO_CMD, true),
+            autoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true),
+            ignoredUpdateTag = prefs.getString(KEY_IGNORED_UPDATE_TAG, "").orEmpty(),
             customShortcuts = shortcuts
         )
     }
@@ -316,6 +320,8 @@ class AppPreferences(context: Context) {
             .putBoolean(KEY_GAMEPAD, s.gamepadPassthroughEnabled)
             .putBoolean(KEY_RUST_QUIC, s.rustQuicEnabled)
             .putBoolean(KEY_MAC_CTRL_TO_CMD, s.macHostMapsControlToCommand)
+            .putBoolean(KEY_AUTO_CHECK_UPDATES, s.autoCheckUpdates)
+            .putString(KEY_IGNORED_UPDATE_TAG, s.ignoredUpdateTag)
             .putString(KEY_SHORTCUTS, json.encodeToString(s.customShortcuts))
             .apply()
     }
@@ -347,6 +353,8 @@ class AppPreferences(context: Context) {
         private const val KEY_GAMEPAD = "gamepad"
         private const val KEY_RUST_QUIC = "rust_quic"
         private const val KEY_MAC_CTRL_TO_CMD = "mac_ctrl_to_cmd"
+        private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates_v1"
+        private const val KEY_IGNORED_UPDATE_TAG = "ignored_update_tag_v1"
         private const val KEY_SHORTCUTS = "custom_shortcuts_v1"
     }
 }

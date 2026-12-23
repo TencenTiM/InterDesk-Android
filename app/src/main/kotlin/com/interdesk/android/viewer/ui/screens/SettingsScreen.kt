@@ -36,6 +36,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -68,7 +69,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.interdesk.android.viewer.AppCoordinator
+import com.interdesk.android.viewer.BuildConfig
 import com.interdesk.android.viewer.transport.AppAppearanceMode
+import com.interdesk.android.viewer.transport.AppUpdateState
 import com.interdesk.android.viewer.transport.ScreenOrientationPreference
 import com.interdesk.android.viewer.transport.TouchInteractionMode
 import com.interdesk.android.viewer.transport.VideoFillMode
@@ -131,6 +134,7 @@ private fun SettingsMainContent(coordinator: AppCoordinator) {
     val wanState by coordinator.wanRegistry.state.collectAsState()
     val wanOnlineDevices by coordinator.wanRegistry.onlineDevices.collectAsState()
     val trustedDevices by coordinator.trustStore.trustedDevices.collectAsState()
+    val updateState by coordinator.updater.state.collectAsState()
     val accountCardInteraction = remember { MutableInteractionSource() }
 
     var activeSheet by remember { mutableStateOf<SettingsPickerSheet?>(null) }
@@ -450,9 +454,102 @@ private fun SettingsMainContent(coordinator: AppCoordinator) {
             }
         }
 
+        // 5. About & GitHub Releases Update
+        SettingsGroup(title = "关于与更新") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { coordinator.updater.openDialogIfUpdateReady() }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "检查更新",
+                    fontSize = 14.sp,
+                    color = InterDeskTextPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                when (val us = updateState) {
+                    is AppUpdateState.Checking -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 1.8.dp,
+                            color = InterDeskAccent
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("检查中…", fontSize = 13.sp, color = InterDeskTextSecondary)
+                    }
+                    is AppUpdateState.UpdateAvailable -> {
+                        Surface(
+                            color = InterDeskAccent.copy(alpha = 0.14f),
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                text = "发现 ${us.release.tagName}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = InterDeskAccent,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    is AppUpdateState.Downloading -> {
+                        val pct = if (us.progress >= 0f) "${(us.progress * 100f).roundToInt()}%" else ""
+                        Text(
+                            text = "下载中 $pct".trim(),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = InterDeskAccent
+                        )
+                    }
+                    is AppUpdateState.ReadyToInstall, is AppUpdateState.PermissionRequired -> {
+                        Surface(
+                            color = InterDeskGreen.copy(alpha = 0.14f),
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                text = "点击安装更新",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = InterDeskGreen,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    is AppUpdateState.UpToDate -> {
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME} · 已是最新",
+                            fontSize = 13.sp,
+                            color = InterDeskGreen
+                        )
+                    }
+                    else -> {
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            fontSize = 13.5.sp,
+                            color = InterDeskTextSecondary
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = InterDeskTextSecondary.copy(alpha = 0.65f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            SettingsDivider()
+            SettingsSwitchRow(
+                title = "启动时自动检查更新",
+                checked = prefs.autoCheckUpdates,
+                onCheckedChange = { v -> coordinator.preferences.update { it.copy(autoCheckUpdates = v) } }
+            )
+        }
+
         // Minimal Footer
         Text(
-            text = "InterDesk · ${Build.MODEL} · ${if (ffiAvailable) "Rust Core v${InterDeskCore.protocolVersion}" else "TLS/UDP"} · ID ${localIdentity.deviceId.take(8)}",
+            text = "InterDesk v${BuildConfig.VERSION_NAME} · ${Build.MODEL} · ${if (ffiAvailable) "Rust Core v${InterDeskCore.protocolVersion}" else "TLS/UDP"} · ID ${localIdentity.deviceId.take(8)}",
             fontSize = 11.sp,
             color = InterDeskTextSecondary.copy(alpha = 0.7f),
             textAlign = TextAlign.Center,
