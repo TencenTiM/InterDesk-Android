@@ -206,6 +206,40 @@ class TrustStore(context: Context) {
         prefs.getString("pwd:${hostKey.lowercase()}", "").orEmpty()
     }
 
+    /**
+     * Saves password under the route key plus stable deviceId / WAN publicId keys so
+     * DHCP or manual LAN IP changes do not lose the remembered password.
+     */
+    fun saveDevicePassword(
+        password: String,
+        hostKey: String,
+        deviceId: String = "",
+        publicId: String = ""
+    ) = synchronized(lock) {
+        if (hostKey.isNotBlank()) savePassword(password, hostKey)
+        if (deviceId.isNotBlank()) savePassword(password, "dev:${deviceId.trim().lowercase()}")
+        val digits = publicId.filter { it.isDigit() }
+        if (digits.length == 10) savePassword(password, "wan:$digits")
+    }
+
+    fun loadDevicePassword(
+        hostKey: String = "",
+        deviceId: String = "",
+        publicId: String = ""
+    ): String = synchronized(lock) {
+        if (hostKey.isNotBlank()) {
+            loadPassword(hostKey).takeIf { it.isNotEmpty() }?.let { return@synchronized it }
+        }
+        if (deviceId.isNotBlank()) {
+            loadPassword("dev:${deviceId.trim().lowercase()}").takeIf { it.isNotEmpty() }?.let { return@synchronized it }
+        }
+        val digits = publicId.filter { it.isDigit() }
+        if (digits.length == 10) {
+            loadPassword("wan:$digits").takeIf { it.isNotEmpty() }?.let { return@synchronized it }
+        }
+        ""
+    }
+
     fun clearAllSavedPasswords() = synchronized(lock) {
         val editor = prefs.edit()
         for (key in prefs.all.keys) {
@@ -228,8 +262,9 @@ class TrustStore(context: Context) {
         var merged = entry
         val matches = hosts.filter { isSameDevice(it, entry) }
         for (existing in matches) {
+            // Preserve previously known LAN host without overriding a newer WAN routeKind
             if (merged.host.isEmpty() && existing.host.isNotEmpty()) {
-                merged = merged.copy(host = existing.host, port = existing.port, routeKind = HostRouteKind.LAN)
+                merged = merged.copy(host = existing.host, port = existing.port)
             }
             if (merged.publicId.isEmpty() && existing.publicId.isNotEmpty()) {
                 merged = merged.copy(publicId = existing.publicId)

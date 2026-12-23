@@ -95,6 +95,7 @@ fun QuickConnectScreen(coordinator: AppCoordinator) {
     val cloudSession by coordinator.cloudAccount.session.collectAsState()
     val wanState by coordinator.wanRegistry.state.collectAsState()
     val recentHosts by coordinator.trustStore.recentHosts.collectAsState()
+    val unifiedDevices by coordinator.unifiedDevices.collectAsState()
     val prefillHost by coordinator.quickConnectHost.collectAsState()
     val prefillPub by coordinator.quickConnectPublicId.collectAsState()
 
@@ -196,11 +197,25 @@ fun QuickConnectScreen(coordinator: AppCoordinator) {
                         errorMessage = null
                         when (val parsed = parseQuickTarget(raw)) {
                             is ParsedQuickTarget.WanCode -> {
-                                val saved = coordinator.trustStore.loadPassword("wan:${parsed.digits}")
+                                val matched = unifiedDevices.firstOrNull {
+                                    it.publicId.filter { c -> c.isDigit() } == parsed.digits
+                                }
+                                val saved = coordinator.trustStore.loadDevicePassword(
+                                    hostKey = "wan:${parsed.digits}",
+                                    deviceId = matched?.deviceId.orEmpty(),
+                                    publicId = parsed.digits
+                                )
                                 if (saved.isNotEmpty() && passwordInput.isEmpty()) passwordInput = saved
                             }
                             is ParsedQuickTarget.LanHost -> {
-                                val saved = coordinator.trustStore.loadPassword("${parsed.host}:${parsed.port}")
+                                val matched = unifiedDevices.firstOrNull {
+                                    it.lanHost.equals(parsed.host, ignoreCase = true) && it.lanPort == parsed.port
+                                }
+                                val saved = coordinator.trustStore.loadDevicePassword(
+                                    hostKey = "${parsed.host}:${parsed.port}",
+                                    deviceId = matched?.deviceId.orEmpty(),
+                                    publicId = matched?.publicId.orEmpty()
+                                )
                                 if (saved.isNotEmpty() && passwordInput.isEmpty()) passwordInput = saved
                             }
                             else -> Unit
@@ -385,14 +400,37 @@ fun QuickConnectScreen(coordinator: AppCoordinator) {
             }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 recentHosts.take(6).forEach { entry ->
+                    val entryPubDigits = entry.publicId.filter { it.isDigit() }
+                    val liveMatch = unifiedDevices.firstOrNull { item ->
+                        (entry.deviceId.isNotEmpty() && item.deviceId.equals(entry.deviceId, ignoreCase = true)) ||
+                            (entryPubDigits.length == 10 && item.publicId.filter { it.isDigit() } == entryPubDigits) ||
+                            (item.savedHostId != null && item.savedHostId == entry.id)
+                    }
                     Surface(
                         onClick = {
-                            if (entry.host.isNotBlank()) {
-                                val pwd = coordinator.trustStore.loadPassword("${entry.host}:${entry.port}")
+                            if (liveMatch != null) {
+                                coordinator.connectDevice(liveMatch)
+                            } else if (entry.routeKind != com.interdesk.android.viewer.transport.HostRouteKind.LAN && entryPubDigits.length == 10) {
+                                val pwd = coordinator.trustStore.loadDevicePassword(
+                                    hostKey = "wan:$entryPubDigits",
+                                    deviceId = entry.deviceId,
+                                    publicId = entryPubDigits
+                                )
+                                coordinator.connectWan(entryPubDigits, entry.name, pwd, true)
+                            } else if (entry.host.isNotBlank()) {
+                                val pwd = coordinator.trustStore.loadDevicePassword(
+                                    hostKey = "${entry.host}:${entry.port}",
+                                    deviceId = entry.deviceId,
+                                    publicId = entryPubDigits
+                                )
                                 coordinator.connectLan(entry.host, entry.port, pwd, true)
-                            } else if (entry.publicId.length == 10) {
-                                val pwd = coordinator.trustStore.loadPassword("wan:${entry.publicId}")
-                                coordinator.connectWan(entry.publicId, entry.name, pwd, true)
+                            } else if (entryPubDigits.length == 10) {
+                                val pwd = coordinator.trustStore.loadDevicePassword(
+                                    hostKey = "wan:$entryPubDigits",
+                                    deviceId = entry.deviceId,
+                                    publicId = entryPubDigits
+                                )
+                                coordinator.connectWan(entryPubDigits, entry.name, pwd, true)
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -408,13 +446,14 @@ fun QuickConnectScreen(coordinator: AppCoordinator) {
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = entry.name.ifBlank { entry.host.ifBlank { entry.publicId } },
+                                    text = liveMatch?.displayName?.ifBlank { null }
+                                        ?: entry.name.ifBlank { entry.host.ifBlank { entry.publicId } },
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
                                     color = InterDeskTextPrimary
                                 )
                                 Text(
-                                    text = if (entry.host.isNotBlank()) {
+                                    text = liveMatch?.primarySubtitle?.ifBlank { null } ?: if (entry.host.isNotBlank()) {
                                         if (entry.port == 50002) entry.host else "${entry.host}:${entry.port}"
                                     } else InternetServiceSettings.formatPublicId(entry.publicId),
                                     fontSize = 12.sp,
@@ -427,7 +466,7 @@ fun QuickConnectScreen(coordinator: AppCoordinator) {
                                 shape = RoundedCornerShape(6.dp)
                             ) {
                                 Text(
-                                    text = entry.routeKind.badgeLabel,
+                                    text = liveMatch?.routeLabel ?: entry.routeKind.badgeLabel,
                                     fontSize = 11.sp,
                                     color = InterDeskTextSecondary,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)

@@ -161,7 +161,7 @@ class TlsFramedConnection private constructor(
             val sslContext = SSLContext.getInstance("TLS")
             sslContext.init(null, arrayOf(trustManager), SecureRandom())
 
-            val trimmedHost = host.trim()
+            val trimmedHost = host.trim().removePrefix("[").removeSuffix("]")
             val isLoopback = trimmedHost == "127.0.0.1" || trimmedHost == "::1" || trimmedHost.equals("localhost", true)
 
             val rawSocket = Socket()
@@ -340,7 +340,8 @@ class PinnedTlsByteConnection private constructor(
         }
 
         private fun resolveCandidateAddresses(host: String, mode: InternetAddressFamilyMode): List<InetAddress> {
-            val all = InetAddress.getAllByName(host).toList()
+            val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
+            val all = InetAddress.getAllByName(cleanHost).toList()
             val v6 = all.filterIsInstance<Inet6Address>()
             val v4 = all.filterIsInstance<Inet4Address>()
             return when (mode) {

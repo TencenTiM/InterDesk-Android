@@ -242,6 +242,7 @@ class RemoteSessionClient(
     @Volatile private var currentTarget: RemoteSessionTarget? = null
     @Volatile private var currentMaterial: SecureSessionMaterial? = null
     @Volatile private var currentPeerIdentity: RemoteDeviceCertificateIdentity? = null
+    @Volatile var onResolveReconnectTarget: ((RemoteSessionTarget, String?) -> RemoteSessionTarget?)? = null
     @Volatile private var pendingLaunchApp: RemoteAppEntry? = null
     @Volatile private var hostSupportsInstalledApps: Boolean = false
     @Volatile private var lastPassword: String = ""
@@ -436,8 +437,57 @@ class RemoteSessionClient(
 
     fun reconnectLastSession() {
         val target = currentTarget ?: return
-        val pwd = lastPassword.ifEmpty { trustStore.loadPassword(target.hostKey) }
-        startConnect(target, pwd, lastRememberPassword, useReconnectTicket = currentMaterial != null)
+        val peerDeviceId = currentPeerIdentity?.deviceId
+        val resolved = onResolveReconnectTarget?.invoke(target, peerDeviceId) ?: target
+        if (resolved != target) {
+            val hint = when (resolved) {
+                is RemoteSessionTarget.Lan -> "检测到设备新 IP (${resolved.host})，正在重连…"
+                is RemoteSessionTarget.WanRelay -> "局域网不可达，已自动切换外网重连…"
+            }
+            showToast(hint)
+        }
+        val pwd = lastPassword.ifEmpty {
+            trustStore.loadDevicePassword(
+                hostKey = resolved.hostKey,
+                deviceId = peerDeviceId.orEmpty(),
+                publicId = (resolved as? RemoteSessionTarget.WanRelay)?.publicId.orEmpty()
+            )
+        }
+        startConnect(resolved, pwd, lastRememberPassword, useReconnectTicket = currentMaterial != null)
+    }
+
+    /**
+     * Called when Android switches networks or local IP addresses (Wi-Fi <-> 5G / DHCP change).
+     * Immediately probes an active session to detect half-open sockets or wakes up backoff reconnect.
+     */
+    fun onNetworkChanged() {
+        if (isAppInBackground) return
+        val phase = _uiState.value.phase
+        if (autoReconnectJob?.isActive == true && currentTarget != null) {
+            autoReconnectJob?.cancel()
+            autoReconnectJob = null
+            reconnectLastSession()
+            return
+        }
+        if (phase !is SessionPhase.Connected) return
+        val expectedGen = sessionGeneration.get()
+        val probeStartMs = SystemClock.elapsedRealtime()
+        sendImmediateProbeAndKeyFrame()
+        foregroundProbeJob?.cancel()
+        foregroundProbeJob = scope.launch {
+            val deadline = probeStartMs + 2_500L
+            while (isActive && sessionGeneration.get() == expectedGen && SystemClock.elapsedRealtime() < deadline) {
+                if (lastControlActivityMs >= probeStartMs) return@launch
+                delay(180L)
+            }
+            if (!isActive || sessionGeneration.get() != expectedGen || _uiState.value.phase !is SessionPhase.Connected) {
+                return@launch
+            }
+            if (lastControlActivityMs < probeStartMs && currentTarget != null) {
+                showToast("网络已切换，正在自动恢复连接…")
+                reconnectLastSession()
+            }
+        }
     }
 
     private fun startConnect(
@@ -740,6 +790,14 @@ class RemoteSessionClient(
             }
 
             var pwd = initialPassword
+            if (pwd.isEmpty() && hello.requiresPasswordAuthentication) {
+                val cachedPwd = trustStore.loadDevicePassword(
+                    hostKey = target.hostKey,
+                    deviceId = hello.deviceId,
+                    publicId = (target as? RemoteSessionTarget.WanRelay)?.publicId.orEmpty()
+                )
+                if (cachedPwd.isNotEmpty()) pwd = cachedPwd
+            }
             var remember = initialRemember
             val authResult = if (hello.requiresPasswordAuthentication) {
                 if (reconnectMaterial != null) {
@@ -803,7 +861,12 @@ class RemoteSessionClient(
             }
 
             if (remember && hello.requiresPasswordAuthentication && pwd.isNotEmpty()) {
-                trustStore.savePassword(pwd, target.hostKey)
+                trustStore.saveDevicePassword(
+                    password = pwd,
+                    hostKey = target.hostKey,
+                    deviceId = hello.deviceId,
+                    publicId = (target as? RemoteSessionTarget.WanRelay)?.publicId.orEmpty()
+                )
             }
             saveTargetToRecentHosts(target, hello.deviceId, _uiState.value.targetOsInfo)
 
@@ -1301,8 +1364,9 @@ class RemoteSessionClient(
         delay(600L)
         if (_uiState.value.phase !is SessionPhase.Connected) return
         val rt = runCatching { rustRuntime ?: RustCoreRuntime().also { rustRuntime = it } }.getOrNull() ?: return
+        val quicHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
         val session = runCatching {
-            rt.connectQuic("$host:$remoteQuicPort", remoteQuicFingerprint, timeoutMs = 4_000)
+            rt.connectQuic("$quicHost:$remoteQuicPort", remoteQuicFingerprint, timeoutMs = 4_000)
         }.getOrNull() ?: return
 
         try {
@@ -1320,7 +1384,7 @@ class RemoteSessionClient(
                 it.copy(
                     rustQuicActive = true,
                     routeBadge = SessionRouteBadge.LAN_QUIC,
-                    routeDetail = "$host:$remoteQuicPort · QUIC"
+                    routeDetail = "$quicHost:$remoteQuicPort · QUIC"
                 )
             }
             session.sendChannelMessage(ChannelKind.CONTROL, byteArrayOf(RustQuicChannelProtocol.CONTROL_KEY_FRAME_REQUEST.toByte()))

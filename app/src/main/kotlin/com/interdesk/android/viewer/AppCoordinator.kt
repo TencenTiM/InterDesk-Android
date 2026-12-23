@@ -2,6 +2,9 @@ package com.interdesk.android.viewer
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import com.interdesk.android.viewer.transport.AppPreferences
 import com.interdesk.android.viewer.transport.CloudAccountClient
 import com.interdesk.android.viewer.transport.DeviceWallpaperStore
@@ -22,6 +25,7 @@ import com.interdesk.protocol.InternetDirectoryEntry
 import com.interdesk.protocol.RemoteAppEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -150,6 +154,10 @@ class AppCoordinator private constructor(context: Context) {
     private val _internetSyncIsError = MutableStateFlow(false)
     val internetSyncIsError: StateFlow<Boolean> = _internetSyncIsError.asStateFlow()
 
+    @Volatile private var lastActiveNetworkHandle: Long? = null
+    @Volatile private var lastLocalIpSignature: String? = null
+    private var networkChangeDebounceJob: Job? = null
+
     @Suppress("UNCHECKED_CAST")
     val unifiedDevices: StateFlow<List<UnifiedDeviceItem>> = combine(
         lanDiscovery.devices,
@@ -169,6 +177,9 @@ class AppCoordinator private constructor(context: Context) {
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     init {
+        session.onResolveReconnectTarget = { lastTarget, peerDeviceId ->
+            resolveLatestTargetForReconnect(lastTarget, peerDeviceId)
+        }
         lanDiscovery.start()
         lanDiscovery.probeSavedLanHosts(trustStore.recentHosts.value)
         if (cloudAccount.isSignedIn) {
@@ -179,6 +190,85 @@ class AppCoordinator private constructor(context: Context) {
         } else {
             wanRegistry.stop()
         }
+        registerNetworkChangeMonitor()
+    }
+
+    private fun registerNetworkChangeMonitor() {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching {
+            val active = cm.activeNetwork
+            lastActiveNetworkHandle = active?.networkHandle
+            lastLocalIpSignature = active?.let { cm.getLinkProperties(it)?.linkAddressesSignature() }
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val handle = network.networkHandle
+                    val prev = lastActiveNetworkHandle
+                    lastActiveNetworkHandle = handle
+                    lastLocalIpSignature = cm.getLinkProperties(network)?.linkAddressesSignature()
+                    if (prev != null && prev != handle) {
+                        scheduleNetworkChangedRecovery()
+                    }
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    val handle = network.networkHandle
+                    val sig = linkProperties.linkAddressesSignature()
+                    val prevHandle = lastActiveNetworkHandle
+                    val prevSig = lastLocalIpSignature
+                    lastActiveNetworkHandle = handle
+                    lastLocalIpSignature = sig
+                    if ((prevHandle != null && prevHandle != handle) || (prevSig != null && prevSig != sig)) {
+                        scheduleNetworkChangedRecovery()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (lastActiveNetworkHandle == network.networkHandle) {
+                        lastActiveNetworkHandle = null
+                        lastLocalIpSignature = null
+                        scheduleNetworkChangedRecovery()
+                    }
+                }
+            })
+        }
+    }
+
+    private fun LinkProperties.linkAddressesSignature(): String =
+        linkAddresses.mapNotNull { it.address?.hostAddress }.sorted().joinToString(",")
+
+    private fun scheduleNetworkChangedRecovery() {
+        networkChangeDebounceJob?.cancel()
+        networkChangeDebounceJob = scope.launch {
+            delay(350L)
+            lanDiscovery.onNetworkChanged(trustStore.recentHosts.value)
+            if (cloudAccount.isSignedIn) {
+                wanRegistry.onNetworkChanged()
+            }
+            session.onNetworkChanged()
+        }
+    }
+
+    private fun resolveLatestTargetForReconnect(
+        lastTarget: com.interdesk.android.viewer.transport.RemoteSessionTarget,
+        peerDeviceId: String?
+    ): com.interdesk.android.viewer.transport.RemoteSessionTarget {
+        if (lastTarget !is com.interdesk.android.viewer.transport.RemoteSessionTarget.Lan) return lastTarget
+        val devices = unifiedDevices.value
+        val matched = devices.firstOrNull { item ->
+            (!peerDeviceId.isNullOrBlank() && item.deviceId.equals(peerDeviceId, ignoreCase = true)) ||
+                (item.lanHost.equals(lastTarget.host, ignoreCase = true) && item.lanPort == lastTarget.port)
+        } ?: return lastTarget
+
+        if (matched.isLanOnline && matched.hasLanRoute) {
+            return com.interdesk.android.viewer.transport.RemoteSessionTarget.Lan(matched.lanHost, matched.lanPort)
+        }
+        if (matched.hasWanRoute && cloudAccount.isSignedIn && (matched.isWanOnline || wanRegistry.state.value.isOnline)) {
+            return com.interdesk.android.viewer.transport.RemoteSessionTarget.WanRelay(
+                publicId = matched.publicId,
+                displayName = matched.displayName
+            )
+        }
+        return lastTarget
     }
 
     suspend fun logoutCloudAccount() {
@@ -407,12 +497,18 @@ class AppCoordinator private constructor(context: Context) {
         val cacheKey = quickLaunchDeviceKey(item)
         val useLan = (item.isLanOnline && item.hasLanRoute) || (!item.hasWanRoute && item.hasLanRoute)
         val (target, pwd) = if (useLan && item.hasLanRoute) {
-            val p = trustStore.loadPassword(item.lanPasswordKey)
-                .ifEmpty { if (item.hasWanRoute) trustStore.loadPassword(item.wanPasswordKey) else "" }
+            val p = trustStore.loadDevicePassword(
+                hostKey = item.lanPasswordKey,
+                deviceId = item.deviceId,
+                publicId = item.publicId
+            )
             com.interdesk.android.viewer.transport.RemoteSessionTarget.Lan(item.lanHost, item.lanPort) to p
         } else if (item.hasWanRoute && cloudAccount.isSignedIn) {
-            val p = trustStore.loadPassword(item.wanPasswordKey)
-                .ifEmpty { if (item.hasLanRoute) trustStore.loadPassword(item.lanPasswordKey) else "" }
+            val p = trustStore.loadDevicePassword(
+                hostKey = item.wanPasswordKey,
+                deviceId = item.deviceId,
+                publicId = item.publicId
+            ).ifEmpty { if (item.hasLanRoute) trustStore.loadPassword(item.lanPasswordKey) else "" }
             com.interdesk.android.viewer.transport.RemoteSessionTarget.WanRelay(item.publicId, item.displayName) to p
         } else {
             return Result.failure(IllegalStateException("设备当前不可达或尚未登录云账号"))
@@ -433,8 +529,11 @@ class AppCoordinator private constructor(context: Context) {
             null -> (item.isLanOnline && item.hasLanRoute) || (!item.hasWanRoute && item.hasLanRoute)
         }
         if (useLan && item.hasLanRoute) {
-            val savedPwd = trustStore.loadPassword(item.lanPasswordKey)
-                .ifEmpty { if (item.hasWanRoute) trustStore.loadPassword(item.wanPasswordKey) else "" }
+            val savedPwd = trustStore.loadDevicePassword(
+                hostKey = item.lanPasswordKey,
+                deviceId = item.deviceId,
+                publicId = item.publicId
+            )
             connectLan(
                 item.lanHost,
                 item.lanPort,
@@ -445,8 +544,11 @@ class AppCoordinator private constructor(context: Context) {
                 launchApp = launchApp
             )
         } else if (item.hasWanRoute) {
-            val savedPwd = trustStore.loadPassword(item.wanPasswordKey)
-                .ifEmpty { if (item.hasLanRoute) trustStore.loadPassword(item.lanPasswordKey) else "" }
+            val savedPwd = trustStore.loadDevicePassword(
+                hostKey = item.wanPasswordKey,
+                deviceId = item.deviceId,
+                publicId = item.publicId
+            ).ifEmpty { if (item.hasLanRoute) trustStore.loadPassword(item.lanPasswordKey) else "" }
             connectWan(
                 item.publicId,
                 item.displayName,
@@ -527,7 +629,12 @@ class AppCoordinator private constructor(context: Context) {
         lanDiscovery.probeSavedLanHosts(trustStore.recentHosts.value)
         if (cloudAccount.isSignedIn) {
             wanRegistry.onForegroundResume()
-            scope.launch { runCatching { cloudAccount.refreshBoundDevices() } }
+            scope.launch {
+                runCatching { cloudAccount.refreshBoundDevices() }
+                if (!wanRegistry.state.value.isOnline) {
+                    provisionInternetFromCloud(forceReconfigure = false)
+                }
+            }
         } else {
             wanRegistry.stop()
         }
@@ -559,8 +666,16 @@ class AppCoordinator private constructor(context: Context) {
         )
         trustStore.updateHost(entry)
         if (updatePassword) {
-            if (item.hasLanRoute) trustStore.savePassword(newPassword, item.lanPasswordKey)
-            if (item.hasWanRoute) trustStore.savePassword(newPassword, item.wanPasswordKey)
+            val primaryKey = if (item.hasLanRoute) item.lanPasswordKey else item.wanPasswordKey
+            trustStore.saveDevicePassword(
+                password = newPassword,
+                hostKey = primaryKey,
+                deviceId = item.deviceId,
+                publicId = item.publicId
+            )
+            if (item.hasLanRoute && item.hasWanRoute) {
+                trustStore.savePassword(newPassword, item.wanPasswordKey)
+            }
         }
     }
 

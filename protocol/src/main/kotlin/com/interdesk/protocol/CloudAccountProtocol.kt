@@ -264,19 +264,10 @@ object CloudAccountProtocol {
             val normalized = normalizeApiBaseUrl(savedSessionUrl)
             if (normalized.isNotEmpty()) return normalized
         }
-        var host = (serverHost ?: "").trim()
-        if (host.startsWith("https://", ignoreCase = true)) {
-            host = host.substring(8)
-        } else if (host.startsWith("http://", ignoreCase = true)) {
-            host = host.substring(7)
-        }
-        host = host.trim('/')
+        val host = (serverHost ?: "").trim()
         if (host.isNotEmpty()) {
-            return if (host.contains(':')) {
-                "https://$host"
-            } else {
-                "https://$host:$DEFAULT_PUBLIC_PORT"
-            }
+            val normalized = normalizeApiBaseUrl(host)
+            if (normalized.isNotEmpty()) return normalized
         }
         return "https://$FALLBACK_SERVER_HOST:$DEFAULT_PUBLIC_PORT"
     }
@@ -322,7 +313,9 @@ object CloudAccountProtocol {
     fun extractServerHost(apiBaseUrl: String): String {
         val normalized = normalizeApiBaseUrl(apiBaseUrl)
         if (normalized.isEmpty()) return ""
-        return runCatching { URI(normalized).host.orEmpty().trim() }.getOrDefault("")
+        return runCatching {
+            URI(normalized).host.orEmpty().trim().removePrefix("[").removeSuffix("]")
+        }.getOrDefault("")
     }
 
     fun formatServerAddressForInput(apiBaseUrl: String): String {

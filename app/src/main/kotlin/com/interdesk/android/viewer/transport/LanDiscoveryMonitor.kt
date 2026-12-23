@@ -32,7 +32,7 @@ data class DiscoveredLanDevice(
     val adapterKind: NetworkAdapterKind,
     val lastSeenEpochMs: Long = System.currentTimeMillis()
 ) {
-    val id: String get() = if (deviceId.isEmpty()) address else "$deviceId@$address"
+    val id: String get() = if (deviceId.isEmpty()) address else deviceId.lowercase()
 }
 
 /**
@@ -66,6 +66,20 @@ class LanDiscoveryMonitor(context: Context) {
     fun restart() {
         stop()
         start()
+    }
+
+    /**
+     * Called when Android switches active network or local IP (e.g. Wi-Fi <-> 5G / router change):
+     * clears stale broadcasts from the previous LAN, rebinds UDP 50000, and re-probes saved LAN hosts.
+     */
+    fun onNetworkChanged(savedHosts: List<SavedHostEntry>) {
+        synchronized(deviceMapLock) {
+            discoveredMap.clear()
+            _devices.value = emptyList()
+        }
+        _reachableSavedHostIds.value = emptySet()
+        restart()
+        probeSavedLanHosts(savedHosts)
     }
 
     fun start() {

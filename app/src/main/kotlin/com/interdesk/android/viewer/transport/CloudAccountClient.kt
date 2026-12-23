@@ -489,30 +489,56 @@ class CloudAccountClient(
     }
 
     private fun configureSelfHostedTlsIfNeeded(conn: HttpsURLConnection) {
+        val rawHost = conn.url.host.orEmpty().trim().removePrefix("[").removeSuffix("]")
+        val pinnedHost = preferences.current.internetSettings.trimmedHost.removePrefix("[").removeSuffix("]")
         val pinnedFp = preferences.current.internetSettings.normalizedFingerprint
-        val host = conn.url.host
-        val isCustomServer = host.equals(preferences.current.internetSettings.trimmedHost, ignoreCase = true) ||
-            conn.url.port == CloudAccountProtocol.DEFAULT_PUBLIC_PORT
-        if (!isCustomServer || pinnedFp.length != 64) return
-        val tm = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = Unit
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
-                val leaf = chain.firstOrNull() ?: return
-                val actual = com.interdesk.protocol.DeviceCertificateInspector.sha256Fingerprint(leaf.encoded)
-                if (!actual.equals(pinnedFp, ignoreCase = true)) {
-                    // Allow CA-signed certs on standard HTTPS too; only fall back if self-signed matches pin
-                    val defaultTm = javax.net.ssl.TrustManagerFactory
-                        .getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
-                        .apply { init(null as java.security.KeyStore?) }
-                        .trustManagers.filterIsInstance<X509TrustManager>().first()
-                    defaultTm.checkServerTrusted(chain, authType)
+        val isIpHost = isIpLiteral(rawHost)
+        val matchesPinnedHost = pinnedHost.isNotEmpty() && rawHost.equals(pinnedHost, ignoreCase = true)
+
+        if (matchesPinnedHost && pinnedFp.length == 64) {
+            // Known self-hosted server with 64-hex pin: allow exact pinned leaf OR standard CA chain
+            val tm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = Unit
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                    val leaf = chain.firstOrNull() ?: return
+                    val actual = com.interdesk.protocol.DeviceCertificateInspector.sha256Fingerprint(leaf.encoded)
+                    if (!actual.equals(pinnedFp, ignoreCase = true)) {
+                        val defaultTm = javax.net.ssl.TrustManagerFactory
+                            .getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
+                            .apply { init(null as java.security.KeyStore?) }
+                            .trustManagers.filterIsInstance<X509TrustManager>().first()
+                        defaultTm.checkServerTrusted(chain, authType)
+                    }
                 }
             }
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(null, arrayOf(tm), SecureRandom())
+            conn.sslSocketFactory = ctx.socketFactory
+            conn.setHostnameVerifier { _, _ -> true }
+            return
         }
-        val ctx = SSLContext.getInstance("TLS")
-        ctx.init(null, arrayOf(tm), SecureRandom())
-        conn.sslSocketFactory = ctx.socketFactory
-        conn.setHostnameVerifier { _, _ -> true }
+
+        // Direct IP login to self-hosted IntraDesk.Server (e.g. https://<IP>:39723) before bootstrap pin is fetched:
+        // server certs are often domain-issued (SAN lacks the IP) or self-signed, so bypass IP-SAN mismatch here.
+        if (isIpHost) {
+            val tm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = Unit
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) = Unit
+            }
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(null, arrayOf(tm), SecureRandom())
+            conn.sslSocketFactory = ctx.socketFactory
+            conn.setHostnameVerifier { _, _ -> true }
+        }
+    }
+
+    private fun isIpLiteral(host: String): Boolean {
+        if (host.isEmpty()) return false
+        if (host.contains(':')) return true // IPv6 literal
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        return parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } && (p.toIntOrNull() in 0..255) }
     }
 }

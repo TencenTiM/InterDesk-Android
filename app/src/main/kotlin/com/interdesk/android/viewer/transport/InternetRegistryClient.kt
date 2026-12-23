@@ -184,6 +184,17 @@ class InternetRegistryClient(
         }
     }
 
+    /**
+     * Immediately breaks any half-open TCP 39720 socket and resets backoff when Android
+     * switches networks or local IP addresses (e.g. Wi-Fi <-> 5G), avoiding the 25-45s zombie window.
+     */
+    fun onNetworkChanged() {
+        if (trustStore.loadCloudAccountSession() == null) return
+        val s = preferences.current.internetSettings
+        if (!s.enabled || !s.isConfigured || !s.isFingerprintValid) return
+        reconnectUsingCurrentPreferences()
+    }
+
     fun refreshDirectoryNow() {
         val conn = activeConnection ?: return
         if (!_state.value.isOnline || !supportsDeviceDirectory) return
@@ -220,7 +231,7 @@ class InternetRegistryClient(
         if (trustStore.loadCloudAccountSession() == null) {
             throw InterDeskProtocolException.InvalidPayload("请先登录云端账号后再使用外网连接。")
         }
-        val conn = activeConnection ?: run {
+        var conn = activeConnection ?: run {
             if (!ensureHealthyOnline(6_000L)) {
                 throw InterDeskProtocolException.InvalidPayload("外网服务未在线，请在云账号页同步状态。")
             }
@@ -238,7 +249,17 @@ class InternetRegistryClient(
             val frameData = InternetRegistryProtocol.encodeFrame(
                 InternetFrame(InternetMessageType.RELAY_REQUEST, reqId, payload)
             )
-            conn.send(frameData)
+            try {
+                conn.send(frameData)
+            } catch (_: Exception) {
+                // Socket may be half-open right after an IP/network change; recycle and retry once.
+                forceRecycleConnection()
+                if (!ensureHealthyOnline(6_000L)) {
+                    throw InterDeskProtocolException.InvalidPayload("网络切换后外网重连超时，请重试。")
+                }
+                conn = activeConnection ?: throw InterDeskProtocolException.InvalidPayload("外网信令通道不可用。")
+                conn.send(frameData)
+            }
             withTimeout(timeoutMs) { deferred.await() }
         } finally {
             pendingRelayRequests.remove(reqId)
