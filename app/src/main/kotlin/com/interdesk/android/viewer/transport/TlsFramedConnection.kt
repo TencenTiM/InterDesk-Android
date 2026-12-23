@@ -9,6 +9,7 @@ import com.interdesk.protocol.SecureChannelPurpose
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.EOFException
@@ -103,6 +104,7 @@ class TlsFramedConnection private constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        sendScope.cancel()
         runCatching { socket.close() }
         runCatching { onClose?.invoke() }
     }
@@ -169,6 +171,7 @@ class TlsFramedConnection private constructor(
             try {
                 rawSocket.tcpNoDelay = true
                 rawSocket.keepAlive = true
+                applyAggressiveTcpKeepAlive(rawSocket)
                 val connectStartNs = System.nanoTime()
                 rawSocket.connect(InetSocketAddress(trimmedHost, port), timeoutMs)
                 val tcpRttMs = if (isLoopback) null else {
@@ -263,6 +266,11 @@ class PinnedTlsByteConnection private constructor(
         }
     }
 
+    fun setReadTimeout(timeoutMs: Int) {
+        if (closed.get()) return
+        runCatching { socket.soTimeout = timeoutMs.coerceAtLeast(0) }
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching { socket.close() }
@@ -309,6 +317,7 @@ class PinnedTlsByteConnection private constructor(
                 try {
                     rawSocket.tcpNoDelay = true
                     rawSocket.keepAlive = true
+                    applyAggressiveTcpKeepAlive(rawSocket)
                     val dialTimeout = if (resolved is Inet6Address && hasV4Fallback && idx < candidates.lastIndex) {
                         minOf(timeoutMs, 2_800)
                     } else {
@@ -350,6 +359,23 @@ class PinnedTlsByteConnection private constructor(
                 InternetAddressFamilyMode.IPV4_ONLY -> v4.ifEmpty { v6 }.ifEmpty { all }
             }
         }
+    }
+}
+
+/**
+ * Best-effort kernel TCP KeepAlive tuning (15s idle / 5s interval / 3 probes) matching Windows/macOS,
+ * avoiding Linux's 2-hour default when NAT entries silently expire on mobile/Wi-Fi networks.
+ */
+private fun applyAggressiveTcpKeepAlive(socket: Socket) {
+    runCatching {
+        val extOpts = Class.forName("jdk.net.ExtendedSocketOptions")
+        val setOption = Socket::class.java.getMethod("setOption", java.net.SocketOption::class.java, Any::class.java)
+        val idle = extOpts.getField("TCP_KEEPIDLE").get(null)
+        val interval = extOpts.getField("TCP_KEEPINTERVAL").get(null)
+        val count = extOpts.getField("TCP_KEEPCOUNT").get(null)
+        setOption.invoke(socket, idle, 15)
+        setOption.invoke(socket, interval, 5)
+        setOption.invoke(socket, count, 3)
     }
 }
 

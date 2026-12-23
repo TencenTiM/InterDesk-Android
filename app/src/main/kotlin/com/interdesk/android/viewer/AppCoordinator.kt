@@ -177,8 +177,8 @@ class AppCoordinator private constructor(context: Context) {
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     init {
-        session.onResolveReconnectTarget = { lastTarget, peerDeviceId ->
-            resolveLatestTargetForReconnect(lastTarget, peerDeviceId)
+        session.onResolveReconnectTarget = { lastTarget, peerDeviceId, markFailed ->
+            resolveLatestTargetForReconnect(lastTarget, peerDeviceId, markFailed)
         }
         lanDiscovery.start()
         lanDiscovery.probeSavedLanHosts(trustStore.recentHosts.value)
@@ -250,16 +250,22 @@ class AppCoordinator private constructor(context: Context) {
 
     private fun resolveLatestTargetForReconnect(
         lastTarget: com.interdesk.android.viewer.transport.RemoteSessionTarget,
-        peerDeviceId: String?
+        peerDeviceId: String?,
+        markFailed: Boolean
     ): com.interdesk.android.viewer.transport.RemoteSessionTarget {
         if (lastTarget !is com.interdesk.android.viewer.transport.RemoteSessionTarget.Lan) return lastTarget
+        if (markFailed) {
+            lanDiscovery.markAddressFailed(lastTarget.host)
+        }
         val devices = unifiedDevices.value
         val matched = devices.firstOrNull { item ->
             (!peerDeviceId.isNullOrBlank() && item.deviceId.equals(peerDeviceId, ignoreCase = true)) ||
                 (item.lanHost.equals(lastTarget.host, ignoreCase = true) && item.lanPort == lastTarget.port)
         } ?: return lastTarget
 
-        if (matched.isLanOnline && matched.hasLanRoute) {
+        val lanStillFresh = matched.isLanOnline && matched.hasLanRoute &&
+            (!markFailed || !matched.lanHost.equals(lastTarget.host, ignoreCase = true))
+        if (lanStillFresh) {
             return com.interdesk.android.viewer.transport.RemoteSessionTarget.Lan(matched.lanHost, matched.lanPort)
         }
         if (matched.hasWanRoute && cloudAccount.isSignedIn && (matched.isWanOnline || wanRegistry.state.value.isOnline)) {

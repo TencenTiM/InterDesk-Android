@@ -82,6 +82,38 @@ class LanDiscoveryMonitor(context: Context) {
         probeSavedLanHosts(savedHosts)
     }
 
+    /**
+     * Immediately deprioritizes/evicts a LAN IP that just failed to dial so reconnect and
+     * device selection do not keep hitting a stale address during the 12s prune window.
+     */
+    fun markAddressFailed(address: String) {
+        val norm = address.trim().removePrefix("[").removeSuffix("]")
+        if (norm.isEmpty()) return
+        synchronized(deviceMapLock) {
+            val iter = discoveredMap.entries.iterator()
+            var changed = false
+            while (iter.hasNext()) {
+                val curAddr = iter.next().value.address.trim().removePrefix("[").removeSuffix("]")
+                if (curAddr.equals(norm, ignoreCase = true)) {
+                    iter.remove()
+                    changed = true
+                }
+            }
+            if (changed) {
+                _devices.value = discoveredMap.values.sortedBy { it.deviceName.lowercase() }
+            }
+        }
+        val currentReachable = _reachableSavedHostIds.value
+        val filtered = currentReachable.filterNot { id ->
+            id.equals(norm, ignoreCase = true) ||
+                id.startsWith("$norm:", ignoreCase = true) ||
+                id.startsWith("[$norm]:", ignoreCase = true)
+        }.toSet()
+        if (filtered.size != currentReachable.size) {
+            _reachableSavedHostIds.value = filtered
+        }
+    }
+
     fun start() {
         if (_isListening.value) return
         listenJob = scope.launch {

@@ -260,7 +260,16 @@ class InternetRegistryClient(
                 conn = activeConnection ?: throw InterDeskProtocolException.InvalidPayload("外网信令通道不可用。")
                 conn.send(frameData)
             }
-            withTimeout(timeoutMs) { deferred.await() }
+            try {
+                withTimeout(timeoutMs) { deferred.await() }
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                // Parity with Windows: if RPC times out and no frame was heard for >15s,
+                // tear down the half-open zombie TCP 39720 socket immediately.
+                if (SystemClock.elapsedRealtime() - lastFrameReceivedMs > 15_000L) {
+                    forceRecycleConnection()
+                }
+                throw e
+            }
         } finally {
             pendingRelayRequests.remove(reqId)
         }
@@ -270,6 +279,43 @@ class InternetRegistryClient(
         targetIdentifier: String,
         purpose: RelayPurpose,
         timeoutMs: Long = 10_000L
+    ): RelayLoopbackTunnel {
+        val maxAttempts = if (purpose == RelayPurpose.CONTROL) 2 else 1
+        var lastError: Exception? = null
+        for (attempt in 1..maxAttempts) {
+            try {
+                return openRelayTunnelOnce(targetIdentifier, purpose, timeoutMs)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                if (e is kotlinx.coroutines.TimeoutCancellationException && attempt < maxAttempts) {
+                    lastError = InterDeskProtocolException.InvalidPayload("外网中继建连超时，正在重试…")
+                    delay(350L)
+                    ensureHealthyOnline(4_000L)
+                    continue
+                }
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                val nonRetryable = e is InterDeskProtocolException.CertificateInvalid ||
+                    isTerminalRelayRejection(e.message)
+                if (attempt >= maxAttempts || nonRetryable) throw e
+                delay(350L)
+                ensureHealthyOnline(4_000L)
+            }
+        }
+        throw lastError ?: InterDeskProtocolException.InvalidPayload("外网中继隧道建立失败。")
+    }
+
+    private fun isTerminalRelayRejection(message: String?): Boolean {
+        val m = message?.lowercase().orEmpty()
+        if (m.isEmpty()) return false
+        return m.contains("请先登录") || m.contains("离线") || m.contains("offline") ||
+            m.contains("不存在") || m.contains("not found") || m.contains("指纹")
+    }
+
+    private suspend fun openRelayTunnelOnce(
+        targetIdentifier: String,
+        purpose: RelayPurpose,
+        timeoutMs: Long
     ): RelayLoopbackTunnel {
         val settings = preferences.current.internetSettings
         val lease = acquireRelayLease(targetIdentifier, purpose, timeoutMs)
@@ -286,9 +332,10 @@ class InternetRegistryClient(
             port = relayPort,
             expectedServerFingerprintHex = settings.normalizedFingerprint,
             addressFamily = InternetAddressFamilyMode.PREFER_IPV6,
-            timeoutMs = timeoutMs.toInt()
+            timeoutMs = minOf(timeoutMs.toInt(), 6_000)
         )
         return try {
+            outer.setReadTimeout(minOf(timeoutMs.toInt(), 4_500))
             val attach = InternetRegistryProtocol.encodeRelayAttach(
                 leaseIdRaw = lease.leaseIdRaw,
                 role = RelayRole.CONTROLLER,
@@ -297,6 +344,7 @@ class InternetRegistryClient(
             )
             outer.send(attach)
             val attachResult = InternetRegistryProtocol.readRelayAttachResult(outer)
+            outer.setReadTimeout(0)
             if (!attachResult.accepted) {
                 throw InterDeskProtocolException.InvalidPayload(
                     attachResult.message.ifEmpty { "中继服务器拒绝配对。" }
@@ -337,7 +385,14 @@ class InternetRegistryClient(
                 InternetFrame(InternetMessageType.P2P_RENDEZVOUS_REQUEST, reqId, payload)
             )
             conn.send(frameData)
-            withTimeout(timeoutMs) { deferred.await() }
+            try {
+                withTimeout(timeoutMs) { deferred.await() }
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                if (SystemClock.elapsedRealtime() - lastFrameReceivedMs > 15_000L) {
+                    forceRecycleConnection()
+                }
+                throw e
+            }
         } finally {
             pendingP2pRequests.remove(reqId)
         }
@@ -506,7 +561,7 @@ class InternetRegistryClient(
         heartbeatJob = scope.launch {
             while (isActive) {
                 delay(15_000L)
-                if (SystemClock.elapsedRealtime() - lastFrameReceivedMs > 45_000L) {
+                if (SystemClock.elapsedRealtime() - lastFrameReceivedMs > 35_000L) {
                     conn.close()
                     break
                 }

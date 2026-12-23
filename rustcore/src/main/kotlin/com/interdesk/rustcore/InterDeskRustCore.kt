@@ -21,6 +21,7 @@ sealed class InterDeskCoreException(message: String) : Exception(message) {
     class Closed : InterDeskCoreException("Rust FFI 句柄已关闭。")
     class InvalidArgument(op: String) : InterDeskCoreException("参数无效：$op")
     class ProtocolError(op: String) : InterDeskCoreException("协议错误：$op")
+    class NotReady(op: String) : InterDeskCoreException("通道背压或未就绪：$op")
     class Timeout(op: String) : InterDeskCoreException("操作超时：$op")
     class Disconnected(op: String) : InterDeskCoreException("连接已断开：$op")
     class InternalError(val code: Int, op: String) : InterDeskCoreException("内部错误($code)：$op")
@@ -29,6 +30,7 @@ sealed class InterDeskCoreException(message: String) : Exception(message) {
         fun fromStatus(status: Int, operation: String): InterDeskCoreException = when (status) {
             FfiStatus.INVALID_ARGUMENT -> InvalidArgument(operation)
             FfiStatus.PROTOCOL_ERROR -> ProtocolError(operation)
+            FfiStatus.NOT_READY -> NotReady(operation)
             FfiStatus.TIMEOUT -> Timeout(operation)
             FfiStatus.DISCONNECTED -> Disconnected(operation)
             else -> InternalError(status, operation)
@@ -493,6 +495,15 @@ class RustQuicSession internal constructor(
     handle: Long
 ) : AutoCloseable {
     private val handleGuard = SafeFfiHandle(handle) { NativeBridge.nativeQuicSessionDestroy(it) }
+    private val videoRecvLock = Any()
+    private val videoMetaScratch = LongArray(6)
+    private val videoWrittenScratch = IntArray(1)
+    private var videoRecvScratch = ByteArray(65_536)
+
+    private val channelRecvLock = Any()
+    private val channelKindScratch = IntArray(1)
+    private val channelWrittenScratch = IntArray(1)
+    private var channelRecvScratch = ByteArray(16_384)
 
     override fun close() = handleGuard.close()
 
@@ -523,12 +534,45 @@ class RustQuicSession internal constructor(
             }
         }
 
-    fun sendChannelMessage(channel: ChannelKind, payload: ByteArray) {
+    /**
+     * Non-blocking channel send returning `false` when Rust FFI bounded outbound queue reports `NOT_READY`.
+     */
+    fun trySendChannelMessage(channel: ChannelKind, payload: ByteArray): Boolean =
         handleGuard.withPointer { session ->
             val st = NativeBridge.nativeQuicSendChannelMsg(session, channel.rawValue, payload, payload.size)
-            if (st != FfiStatus.OK) {
-                throw InterDeskCoreException.fromStatus(st, "interdesk_quic_send_channel_msg")
+            when (st) {
+                FfiStatus.OK -> true
+                FfiStatus.NOT_READY -> false
+                else -> throw InterDeskCoreException.fromStatus(st, "interdesk_quic_send_channel_msg")
             }
+        }
+
+    /**
+     * Sends a channel message with bounded-queue backpressure retry (`FfiStatus.NOT_READY`, 2ms backoff,
+     * up to `maxBackpressureRetries` attempts) to stay compatible with bounded `interdesk-ffi` channels.
+     */
+    fun sendChannelMessage(
+        channel: ChannelKind,
+        payload: ByteArray,
+        maxBackpressureRetries: Int = 50
+    ) {
+        var attempt = 0
+        while (true) {
+            val st = handleGuard.withPointer { session ->
+                NativeBridge.nativeQuicSendChannelMsg(session, channel.rawValue, payload, payload.size)
+            }
+            if (st == FfiStatus.OK) return
+            if (st == FfiStatus.NOT_READY && attempt < maxBackpressureRetries) {
+                attempt++
+                try {
+                    Thread.sleep(2L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw InterDeskCoreException.NotReady("interdesk_quic_send_channel_msg(interrupted)")
+                }
+                continue
+            }
+            throw InterDeskCoreException.fromStatus(st, "interdesk_quic_send_channel_msg")
         }
     }
 
@@ -571,22 +615,29 @@ class RustQuicSession internal constructor(
     private inline fun recvVideoFrameInternal(
         initialCap: Int,
         call: (LongArray, ByteArray, IntArray) -> Int
-    ): ReceivedVideoFrame? {
-        val metaArr = LongArray(6)
-        val writtenArr = IntArray(1)
-        var buf = ByteArray(maxOf(1024, initialCap))
-        val first = call(metaArr, buf, writtenArr)
-        if (first == FfiStatus.NOT_READY || first == FfiStatus.TIMEOUT) return null
-        if (first == FfiStatus.OK) {
-            return ReceivedVideoFrame(VideoFrameMeta.fromArray(metaArr), buf.copyOf(writtenArr[0]))
+    ): ReceivedVideoFrame? = synchronized(videoRecvLock) {
+        val minCap = maxOf(1024, initialCap)
+        if (videoRecvScratch.size < minCap) {
+            videoRecvScratch = ByteArray(minCap)
         }
-        if (first == FfiStatus.BUFFER_TOO_SMALL && writtenArr[0] > 0) {
-            buf = ByteArray(writtenArr[0])
-            val second = call(metaArr, buf, writtenArr)
+        val first = call(videoMetaScratch, videoRecvScratch, videoWrittenScratch)
+        if (first == FfiStatus.NOT_READY || first == FfiStatus.TIMEOUT) return@synchronized null
+        if (first == FfiStatus.OK) {
+            return@synchronized ReceivedVideoFrame(
+                VideoFrameMeta.fromArray(videoMetaScratch),
+                videoRecvScratch.copyOf(videoWrittenScratch[0])
+            )
+        }
+        if (first == FfiStatus.BUFFER_TOO_SMALL && videoWrittenScratch[0] > 0) {
+            videoRecvScratch = ByteArray(videoWrittenScratch[0])
+            val second = call(videoMetaScratch, videoRecvScratch, videoWrittenScratch)
             if (second != FfiStatus.OK) {
                 throw InterDeskCoreException.fromStatus(second, "quic_recv_video_frame(retry)")
             }
-            return ReceivedVideoFrame(VideoFrameMeta.fromArray(metaArr), buf.copyOf(writtenArr[0]))
+            return@synchronized ReceivedVideoFrame(
+                VideoFrameMeta.fromArray(videoMetaScratch),
+                videoRecvScratch.copyOf(videoWrittenScratch[0])
+            )
         }
         throw InterDeskCoreException.fromStatus(first, "quic_recv_video_frame")
     }
@@ -594,26 +645,27 @@ class RustQuicSession internal constructor(
     private inline fun recvChannelMsgInternal(
         initialCap: Int,
         call: (IntArray, ByteArray, IntArray) -> Int
-    ): ReceivedChannelMessage? {
-        val chArr = IntArray(1)
-        val writtenArr = IntArray(1)
-        var buf = ByteArray(maxOf(256, initialCap))
-        val first = call(chArr, buf, writtenArr)
-        if (first == FfiStatus.NOT_READY || first == FfiStatus.TIMEOUT) return null
-        if (first == FfiStatus.OK) {
-            val ch = ChannelKind.fromRaw(chArr[0])
-                ?: throw InterDeskCoreException.ProtocolError("未知通道类型: ${chArr[0]}")
-            return ReceivedChannelMessage(ch, buf.copyOf(writtenArr[0]))
+    ): ReceivedChannelMessage? = synchronized(channelRecvLock) {
+        val minCap = maxOf(256, initialCap)
+        if (channelRecvScratch.size < minCap) {
+            channelRecvScratch = ByteArray(minCap)
         }
-        if (first == FfiStatus.BUFFER_TOO_SMALL && writtenArr[0] > 0) {
-            buf = ByteArray(writtenArr[0])
-            val second = call(chArr, buf, writtenArr)
+        val first = call(channelKindScratch, channelRecvScratch, channelWrittenScratch)
+        if (first == FfiStatus.NOT_READY || first == FfiStatus.TIMEOUT) return@synchronized null
+        if (first == FfiStatus.OK) {
+            val ch = ChannelKind.fromRaw(channelKindScratch[0])
+                ?: throw InterDeskCoreException.ProtocolError("未知通道类型: ${channelKindScratch[0]}")
+            return@synchronized ReceivedChannelMessage(ch, channelRecvScratch.copyOf(channelWrittenScratch[0]))
+        }
+        if (first == FfiStatus.BUFFER_TOO_SMALL && channelWrittenScratch[0] > 0) {
+            channelRecvScratch = ByteArray(channelWrittenScratch[0])
+            val second = call(channelKindScratch, channelRecvScratch, channelWrittenScratch)
             if (second != FfiStatus.OK) {
                 throw InterDeskCoreException.fromStatus(second, "quic_recv_channel_msg(retry)")
             }
-            val ch = ChannelKind.fromRaw(chArr[0])
-                ?: throw InterDeskCoreException.ProtocolError("未知通道类型: ${chArr[0]}")
-            return ReceivedChannelMessage(ch, buf.copyOf(writtenArr[0]))
+            val ch = ChannelKind.fromRaw(channelKindScratch[0])
+                ?: throw InterDeskCoreException.ProtocolError("未知通道类型: ${channelKindScratch[0]}")
+            return@synchronized ReceivedChannelMessage(ch, channelRecvScratch.copyOf(channelWrittenScratch[0]))
         }
         throw InterDeskCoreException.fromStatus(first, "quic_recv_channel_msg")
     }
@@ -714,6 +766,11 @@ class RustMediaReceiver(
 ) : AutoCloseable {
     private val lock = Any()
     private var handle: Long
+    private val frameMetaScratch = LongArray(6)
+    private val frameWrittenScratch = IntArray(1)
+    private var frameRecvScratch = ByteArray(65_536)
+    private val controlWrittenScratch = IntArray(1)
+    private var controlRecvScratch = ByteArray(512)
 
     init {
         if (!InterDeskCore.isFfiAvailable) {
@@ -749,29 +806,49 @@ class RustMediaReceiver(
     }
 
     fun popFrame(initialBufferCapacity: Int = 65_536): ReceivedVideoFrame? = withHandle { receiver ->
-        val metaArr = LongArray(6)
-        val writtenArr = IntArray(1)
-        var buf = ByteArray(maxOf(1024, initialBufferCapacity))
-        val first = NativeBridge.nativeMediaReceiverPopFrame(receiver, metaArr, buf, writtenArr)
+        val minCap = maxOf(1024, initialBufferCapacity)
+        if (frameRecvScratch.size < minCap) {
+            frameRecvScratch = ByteArray(minCap)
+        }
+        val first = NativeBridge.nativeMediaReceiverPopFrame(receiver, frameMetaScratch, frameRecvScratch, frameWrittenScratch)
         if (first == FfiStatus.NOT_READY) return@withHandle null
         if (first == FfiStatus.OK) {
-            return@withHandle ReceivedVideoFrame(VideoFrameMeta.fromArray(metaArr), buf.copyOf(writtenArr[0]))
+            return@withHandle ReceivedVideoFrame(
+                VideoFrameMeta.fromArray(frameMetaScratch),
+                frameRecvScratch.copyOf(frameWrittenScratch[0])
+            )
         }
-        if (first == FfiStatus.BUFFER_TOO_SMALL && writtenArr[0] > 0) {
-            buf = ByteArray(writtenArr[0])
-            val second = NativeBridge.nativeMediaReceiverPopFrame(receiver, metaArr, buf, writtenArr)
+        if (first == FfiStatus.BUFFER_TOO_SMALL && frameWrittenScratch[0] > 0) {
+            frameRecvScratch = ByteArray(frameWrittenScratch[0])
+            val second = NativeBridge.nativeMediaReceiverPopFrame(receiver, frameMetaScratch, frameRecvScratch, frameWrittenScratch)
             if (second != FfiStatus.OK) {
                 throw InterDeskCoreException.fromStatus(second, "interdesk_media_receiver_pop_frame(retry)")
             }
-            return@withHandle ReceivedVideoFrame(VideoFrameMeta.fromArray(metaArr), buf.copyOf(writtenArr[0]))
+            return@withHandle ReceivedVideoFrame(
+                VideoFrameMeta.fromArray(frameMetaScratch),
+                frameRecvScratch.copyOf(frameWrittenScratch[0])
+            )
         }
         throw InterDeskCoreException.fromStatus(first, "interdesk_media_receiver_pop_frame")
     }
 
     fun popControl(initialBufferCapacity: Int = 512): ByteArray? = withHandle { receiver ->
-        popBytePacket(initialBufferCapacity) { buf, outWritten ->
-            NativeBridge.nativeMediaReceiverPopControl(receiver, buf, outWritten)
+        val minCap = maxOf(128, initialBufferCapacity)
+        if (controlRecvScratch.size < minCap) {
+            controlRecvScratch = ByteArray(minCap)
         }
+        val first = NativeBridge.nativeMediaReceiverPopControl(receiver, controlRecvScratch, controlWrittenScratch)
+        if (first == FfiStatus.NOT_READY) return@withHandle null
+        if (first == FfiStatus.OK) return@withHandle controlRecvScratch.copyOf(controlWrittenScratch[0])
+        if (first == FfiStatus.BUFFER_TOO_SMALL && controlWrittenScratch[0] > 0) {
+            controlRecvScratch = ByteArray(controlWrittenScratch[0])
+            val second = NativeBridge.nativeMediaReceiverPopControl(receiver, controlRecvScratch, controlWrittenScratch)
+            if (second != FfiStatus.OK) {
+                throw InterDeskCoreException.fromStatus(second, "interdesk_media_receiver_pop_control(retry)")
+            }
+            return@withHandle controlRecvScratch.copyOf(controlWrittenScratch[0])
+        }
+        throw InterDeskCoreException.fromStatus(first, "interdesk_media_receiver_pop_control")
     }
 
     fun stats(): MediaPipelineStats = withHandle { receiver ->

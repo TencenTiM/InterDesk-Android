@@ -89,8 +89,11 @@ class RemoteFileTransferClient(private val context: Context) {
     val tasks: StateFlow<List<FileTransferTaskItem>> = _tasks.asStateFlow()
 
     private var channelOpener: (suspend () -> TlsFramedConnection)? = null
+    private var sessionRecoveryHandler: (suspend () -> Boolean)? = null
     private var browseConn: TlsFramedConnection? = null
     private val activeJobs = mutableMapOf<UUID, Job>()
+
+    val isAttached: Boolean get() = channelOpener != null
 
     val downloadsDir: File
         get() {
@@ -98,12 +101,37 @@ class RemoteFileTransferClient(private val context: Context) {
             return File(ext, "InterDesk").apply { mkdirs() }
         }
 
-    fun attach(opener: suspend () -> TlsFramedConnection) {
+    fun attach(
+        opener: suspend () -> TlsFramedConnection,
+        onRecoverSession: (suspend () -> Boolean)? = null
+    ) {
         disconnect()
         channelOpener = opener
+        sessionRecoveryHandler = onRecoverSession
         scope.launch {
             loadQuickPaths()
             navigateTo("")
+        }
+    }
+
+    /**
+     * Called during automatic main-session reconnect: drops the broken file socket
+     * without clearing `channelOpener`, `sessionRecoveryHandler`, or the current folder path.
+     */
+    fun suspendForSessionReconnect() {
+        runCatching { browseConn?.close() }
+        browseConn = null
+        _isConnected.value = false
+    }
+
+    /** Called once the main control session transitions back to Connected. */
+    fun onSessionRestored() {
+        if (!isAttached) return
+        if (_error.value != null) {
+            _error.value = null
+        }
+        if (_quickPaths.value.isEmpty()) {
+            scope.launch { loadQuickPaths() }
         }
     }
 
@@ -113,6 +141,7 @@ class RemoteFileTransferClient(private val context: Context) {
         runCatching { browseConn?.close() }
         browseConn = null
         channelOpener = null
+        sessionRecoveryHandler = null
         _isConnected.value = false
         _items.value = emptyList()
         _quickPaths.value = emptyList()
@@ -139,6 +168,24 @@ class RemoteFileTransferClient(private val context: Context) {
         }
     }
 
+    private suspend fun openFileStreamWithRecovery(): TlsFramedConnection {
+        return try {
+            openAuthenticatedFileStream()
+        } catch (firstErr: Exception) {
+            val recovery = sessionRecoveryHandler
+            if (recovery == null || !isRecoverableFileError(firstErr)) throw firstErr
+            val recovered = runCatching { recovery() }.getOrDefault(false)
+            if (!recovered) throw firstErr
+            openAuthenticatedFileStream()
+        }
+    }
+
+    private fun isRecoverableFileError(e: Throwable): Boolean {
+        if (e is kotlinx.coroutines.CancellationException && e !is kotlinx.coroutines.TimeoutCancellationException) return false
+        if (e is InterDeskProtocolException.AuthenticationFailed || e is InterDeskProtocolException.CertificateInvalid) return false
+        return true
+    }
+
     private suspend fun getOrOpenBrowseConn(): TlsFramedConnection {
         browseConn?.let { return it }
         val opened = openAuthenticatedFileStream()
@@ -147,23 +194,56 @@ class RemoteFileTransferClient(private val context: Context) {
         return opened
     }
 
+    private suspend fun <T> executeBrowseWithAutoReconnect(block: suspend (TlsFramedConnection) -> T): T {
+        return try {
+            block(getOrOpenBrowseConn())
+        } catch (firstErr: Exception) {
+            if (!isRecoverableFileError(firstErr)) throw firstErr
+            runCatching { browseConn?.close() }
+            browseConn = null
+            _isConnected.value = false
+            // Retry 1: reopen file subchannel directly (handles stale browse stream)
+            try {
+                val reopened = openAuthenticatedFileStream()
+                browseConn = reopened
+                _isConnected.value = true
+                block(reopened)
+            } catch (secondErr: Exception) {
+                runCatching { browseConn?.close() }
+                browseConn = null
+                _isConnected.value = false
+                // Retry 2: if subchannel/ticket failed because the main control session is half-dead
+                // or host changed IP, rebuild the main control session once and retry.
+                val recovery = sessionRecoveryHandler
+                if (recovery == null || !isRecoverableFileError(secondErr)) throw secondErr
+                val recovered = runCatching { recovery() }.getOrDefault(false)
+                if (!recovered) throw secondErr
+                val rebuilt = openAuthenticatedFileStream()
+                browseConn = rebuilt
+                _isConnected.value = true
+                block(rebuilt)
+            }
+        }
+    }
+
     fun navigateTo(path: String) {
         scope.launch {
             browseMutex.withLock {
                 _isLoading.value = true
                 _error.value = null
                 try {
-                    val conn = getOrOpenBrowseConn()
-                    val frame = if (path.isBlank()) {
-                        FileTransferFrame(FileTransferFrameType.LIST_DRIVES)
-                    } else {
-                        FileTransferFrame(
-                            FileTransferFrameType.LIST_DIRECTORY,
-                            payload = FileTransferV2Protocol.encodeStringPayload(path)
-                        )
+                    val resp = executeBrowseWithAutoReconnect { conn ->
+                        val frame = if (path.isBlank()) {
+                            FileTransferFrame(FileTransferFrameType.LIST_DRIVES)
+                        } else {
+                            FileTransferFrame(
+                                FileTransferFrameType.LIST_DIRECTORY,
+                                payload = FileTransferV2Protocol.encodeStringPayload(path)
+                            )
+                        }
+                        conn.send(FileTransferV2Protocol.encodeFrame(frame))
+                        FileTransferV2Protocol.readFrame(conn)
                     }
-                    conn.send(FileTransferV2Protocol.encodeFrame(frame))
-                    val resp = FileTransferV2Protocol.readFrame(conn)
                     if (resp.type == FileTransferFrameType.ERROR) {
                         _error.value = runCatching { FileTransferV2Protocol.decodeStringPayload(resp.payload) }
                             .getOrDefault("目录读取失败")
@@ -179,6 +259,7 @@ class RemoteFileTransferClient(private val context: Context) {
                 } catch (e: Exception) {
                     runCatching { browseConn?.close() }
                     browseConn = null
+                    _isConnected.value = false
                     _error.value = e.message ?: "读取远端目录失败"
                 } finally {
                     _isLoading.value = false
@@ -205,9 +286,10 @@ class RemoteFileTransferClient(private val context: Context) {
     private suspend fun loadQuickPaths() {
         browseMutex.withLock {
             runCatching {
-                val conn = getOrOpenBrowseConn()
-                conn.send(FileTransferV2Protocol.encodeFrame(FileTransferFrame(FileTransferFrameType.LIST_QUICK_PATHS)))
-                val resp = FileTransferV2Protocol.readFrame(conn)
+                val resp = executeBrowseWithAutoReconnect { conn ->
+                    conn.send(FileTransferV2Protocol.encodeFrame(FileTransferFrame(FileTransferFrameType.LIST_QUICK_PATHS)))
+                    FileTransferV2Protocol.readFrame(conn)
+                }
                 if (resp.type == FileTransferFrameType.QUICK_PATHS_RESULT) {
                     val jsonStr = FileTransferV2Protocol.decodeStringPayload(resp.payload)
                     val list = json.decodeFromString(ListSerializer(RemoteQuickPathItem.serializer()), jsonStr)
@@ -235,7 +317,7 @@ class RemoteFileTransferClient(private val context: Context) {
         val job = scope.launch {
             var conn: TlsFramedConnection? = null
             try {
-                conn = openAuthenticatedFileStream()
+                conn = openFileStreamWithRecovery()
                 val openPayload = FileTransferV2Protocol.encodeOpenPayload(remoteFullPath, item.fileSize)
                 conn.send(
                     FileTransferV2Protocol.encodeFrame(
@@ -308,7 +390,7 @@ class RemoteFileTransferClient(private val context: Context) {
         val job = scope.launch {
             var conn: TlsFramedConnection? = null
             try {
-                conn = openAuthenticatedFileStream()
+                conn = openFileStreamWithRecovery()
                 val openPayload = FileTransferV2Protocol.encodeOpenPayload(remoteFullPath, fileSize)
                 conn.send(
                     FileTransferV2Protocol.encodeFrame(

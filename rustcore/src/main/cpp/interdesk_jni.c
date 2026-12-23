@@ -123,6 +123,41 @@ typedef struct IdFfiApi {
 static IdFfiApi g_api;
 static pthread_once_t g_api_once = PTHREAD_ONCE_INIT;
 
+/* Per-thread reusable scratch buffer for blocking wait_* JNI calls so 60-120Hz video/channel
+ * receive loops avoid per-frame malloc/free without pinning JVM arrays during condvar waits. */
+typedef struct TlsWaitBuf {
+    uint8_t *data;
+    size_t   cap;
+} TlsWaitBuf;
+
+static pthread_key_t g_tls_wait_buf_key;
+static int g_tls_wait_buf_key_ready = 0;
+
+static void destroy_tls_wait_buf(void *ptr) {
+    TlsWaitBuf *b = (TlsWaitBuf *) ptr;
+    if (!b) return;
+    free(b->data);
+    free(b);
+}
+
+static uint8_t *acquire_tls_wait_buf(size_t needed) {
+    size_t want = needed > 0 ? needed : 1;
+    if (!g_tls_wait_buf_key_ready) return NULL;
+    TlsWaitBuf *b = (TlsWaitBuf *) pthread_getspecific(g_tls_wait_buf_key);
+    if (!b) {
+        b = (TlsWaitBuf *) calloc(1, sizeof(TlsWaitBuf));
+        if (!b) return NULL;
+        pthread_setspecific(g_tls_wait_buf_key, b);
+    }
+    if (b->cap < want) {
+        uint8_t *grown = (uint8_t *) realloc(b->data, want);
+        if (!grown) return NULL;
+        b->data = grown;
+        b->cap = want;
+    }
+    return b->data;
+}
+
 #define RESOLVE_SYM(field, sym_name) do { \
     g_api.field = dlsym(h, sym_name); \
     if (!g_api.field) { \
@@ -138,6 +173,9 @@ static pthread_once_t g_api_once = PTHREAD_ONCE_INIT;
 
 static void init_ffi_api_once(void) {
     memset(&g_api, 0, sizeof(g_api));
+    if (pthread_key_create(&g_tls_wait_buf_key, destroy_tls_wait_buf) == 0) {
+        g_tls_wait_buf_key_ready = 1;
+    }
     void *h = dlopen("libinterdesk_ffi.so", RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         const char *err = dlerror();
@@ -410,8 +448,13 @@ JNIEXPORT jint JNICALL JNI_FN(nativeQuicWaitVideoFrame)(
     if (!g_api.quic_wait_video_frame) return ID_FFI_NOT_READY;
 
     jsize cap = (*env)->GetArrayLength(env, out_buf);
-    uint8_t *tmp = (uint8_t *) malloc((size_t)(cap > 0 ? cap : 1));
-    if (!tmp) return ID_FFI_INTERNAL_ERROR;
+    uint8_t *tmp = acquire_tls_wait_buf((size_t)(cap > 0 ? cap : 1));
+    int heap_fallback = 0;
+    if (!tmp) {
+        tmp = (uint8_t *) malloc((size_t)(cap > 0 ? cap : 1));
+        if (!tmp) return ID_FFI_INTERNAL_ERROR;
+        heap_fallback = 1;
+    }
 
     IdVideoFrameMeta meta;
     memset(&meta, 0, sizeof(meta));
@@ -422,7 +465,7 @@ JNIEXPORT jint JNICALL JNI_FN(nativeQuicWaitVideoFrame)(
     if (st == ID_FFI_OK && written > 0) {
         (*env)->SetByteArrayRegion(env, out_buf, 0, (jsize) written, (const jbyte *) tmp);
     }
-    free(tmp);
+    if (heap_fallback) free(tmp);
 
     jint w = (jint) written;
     (*env)->SetIntArrayRegion(env, out_written, 0, 1, &w);
@@ -476,8 +519,13 @@ JNIEXPORT jint JNICALL JNI_FN(nativeQuicWaitChannelMsg)(
     if (!g_api.quic_wait_channel_msg) return ID_FFI_NOT_READY;
 
     jsize cap = (*env)->GetArrayLength(env, out_buf);
-    uint8_t *tmp = (uint8_t *) malloc((size_t)(cap > 0 ? cap : 1));
-    if (!tmp) return ID_FFI_INTERNAL_ERROR;
+    uint8_t *tmp = acquire_tls_wait_buf((size_t)(cap > 0 ? cap : 1));
+    int heap_fallback = 0;
+    if (!tmp) {
+        tmp = (uint8_t *) malloc((size_t)(cap > 0 ? cap : 1));
+        if (!tmp) return ID_FFI_INTERNAL_ERROR;
+        heap_fallback = 1;
+    }
 
     uint8_t ch = 0;
     size_t written = 0;
@@ -487,7 +535,7 @@ JNIEXPORT jint JNICALL JNI_FN(nativeQuicWaitChannelMsg)(
     if (st == ID_FFI_OK && written > 0) {
         (*env)->SetByteArrayRegion(env, out_buf, 0, (jsize) written, (const jbyte *) tmp);
     }
-    free(tmp);
+    if (heap_fallback) free(tmp);
 
     jint ch_i = (jint) ch;
     jint w = (jint) written;

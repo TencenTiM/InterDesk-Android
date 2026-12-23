@@ -65,6 +65,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -242,7 +244,9 @@ class RemoteSessionClient(
     @Volatile private var currentTarget: RemoteSessionTarget? = null
     @Volatile private var currentMaterial: SecureSessionMaterial? = null
     @Volatile private var currentPeerIdentity: RemoteDeviceCertificateIdentity? = null
-    @Volatile var onResolveReconnectTarget: ((RemoteSessionTarget, String?) -> RemoteSessionTarget?)? = null
+    @Volatile var onResolveReconnectTarget: ((RemoteSessionTarget, String?, Boolean) -> RemoteSessionTarget?)? = null
+    @Volatile private var didInitialRouteFallback: Boolean = false
+    private val subchannelRecoveryMutex = Mutex()
     @Volatile private var pendingLaunchApp: RemoteAppEntry? = null
     @Volatile private var hostSupportsInstalledApps: Boolean = false
     @Volatile private var lastPassword: String = ""
@@ -337,6 +341,7 @@ class RemoteSessionClient(
             return
         }
         pendingLaunchApp = launchApp
+        didInitialRouteFallback = false
         startConnect(RemoteSessionTarget.Lan(trimmed, port), password, rememberPassword, useReconnectTicket = false)
     }
 
@@ -353,6 +358,7 @@ class RemoteSessionClient(
             return
         }
         pendingLaunchApp = launchApp
+        didInitialRouteFallback = false
         startConnect(RemoteSessionTarget.WanRelay(digits, displayName), password, rememberPassword, useReconnectTicket = false)
     }
 
@@ -435,10 +441,10 @@ class RemoteSessionClient(
         }
     }
 
-    fun reconnectLastSession() {
+    fun reconnectLastSession(markCurrentFailed: Boolean = false) {
         val target = currentTarget ?: return
         val peerDeviceId = currentPeerIdentity?.deviceId
-        val resolved = onResolveReconnectTarget?.invoke(target, peerDeviceId) ?: target
+        val resolved = onResolveReconnectTarget?.invoke(target, peerDeviceId, markCurrentFailed) ?: target
         if (resolved != target) {
             val hint = when (resolved) {
                 is RemoteSessionTarget.Lan -> "检测到设备新 IP (${resolved.host})，正在重连…"
@@ -454,6 +460,38 @@ class RemoteSessionClient(
             )
         }
         startConnect(resolved, pwd, lastRememberPassword, useReconnectTicket = currentMaterial != null)
+    }
+
+    /**
+     * Called by subchannel clients (such as File Transfer V2) when opening a subchannel fails
+     * due to a half-dead TLS control session, expired tickets, or a host IP change.
+     */
+    private suspend fun recoverControlSessionForSubchannel(): Boolean = subchannelRecoveryMutex.withLock {
+        val target = currentTarget ?: return@withLock false
+        if (isAppInBackground) return@withLock false
+        // If not already in the middle of a reconnect, force a fresh reconnect of the dead session
+        if (_uiState.value.phase !is SessionPhase.Connecting) {
+            reconnectLastSession(markCurrentFailed = true)
+        }
+        val deadline = SystemClock.elapsedRealtime() + 10_000L
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val s = _uiState.value
+            if (s.phase is SessionPhase.Connected && controlConn != null) return@withLock true
+            if (s.phase is SessionPhase.Idle || s.pendingPasswordPrompt != null || s.pendingTrustPrompt != null) {
+                return@withLock false
+            }
+            if (s.phase is SessionPhase.Disconnected && autoReconnectJob?.isActive != true) {
+                // Retry once more if we haven't switched route yet
+                val alt = onResolveReconnectTarget?.invoke(target, currentPeerIdentity?.deviceId, true)
+                if (alt != null && alt != target) {
+                    reconnectLastSession(markCurrentFailed = false)
+                } else {
+                    return@withLock false
+                }
+            }
+            delay(180L)
+        }
+        _uiState.value.phase is SessionPhase.Connected && controlConn != null
     }
 
     /**
@@ -485,7 +523,7 @@ class RemoteSessionClient(
             }
             if (lastControlActivityMs < probeStartMs && currentTarget != null) {
                 showToast("网络已切换，正在自动恢复连接…")
-                reconnectLastSession()
+                reconnectLastSession(markCurrentFailed = true)
             }
         }
     }
@@ -679,7 +717,11 @@ class RemoteSessionClient(
         audioPlayer.stop()
         gamepadManager.stop()
         portForwardManager.stopAll()
-        fileTransferClient.disconnect()
+        if (clearReconnectState) {
+            fileTransferClient.disconnect()
+        } else {
+            fileTransferClient.suspendForSessionReconnect()
+        }
 
         runCatching { rustQuicSession?.close() }
         rustQuicSession = null
@@ -895,6 +937,7 @@ class RemoteSessionClient(
                 )
             }
             RemoteSessionForegroundService.start(appContext, deviceName)
+            fileTransferClient.onSessionRestored()
 
             startPingLoop(control)
             startVideoReceiver(target, material, control.peerIdentity)
@@ -927,6 +970,28 @@ class RemoteSessionClient(
             android.util.Log.e("InterDeskSession", "runSession error (${e::class.java.simpleName}): ${e.message}", e)
             val fatalAuth = e is InterDeskProtocolException.AuthenticationFailed ||
                 e is InterDeskProtocolException.CertificateInvalid
+            if (!fatalAuth && !isAppInBackground && currentMaterial == null && !didInitialRouteFallback &&
+                target is RemoteSessionTarget.Lan
+            ) {
+                val alt = onResolveReconnectTarget?.invoke(target, currentPeerIdentity?.deviceId, true)
+                if (alt != null && alt != target) {
+                    didInitialRouteFallback = true
+                    val hint = when (alt) {
+                        is RemoteSessionTarget.Lan -> "原 IP 连接失败，自动尝试新 IP (${alt.host})…"
+                        is RemoteSessionTarget.WanRelay -> "局域网连接失败，正在自动切换外网连接…"
+                    }
+                    showToast(hint)
+                    val fallbackPwd = lastPassword.ifEmpty {
+                        trustStore.loadDevicePassword(
+                            hostKey = alt.hostKey,
+                            deviceId = currentPeerIdentity?.deviceId.orEmpty(),
+                            publicId = (alt as? RemoteSessionTarget.WanRelay)?.publicId.orEmpty()
+                        )
+                    }
+                    startConnect(alt, fallbackPwd, lastRememberPassword, useReconnectTicket = false)
+                    return
+                }
+            }
             val canAuto = !fatalAuth && !isAppInBackground && shouldAutoReconnect &&
                 currentMaterial != null && currentTarget != null && consecutiveAutoReconnects < 3
             if (canAuto) {
@@ -942,7 +1007,7 @@ class RemoteSessionClient(
                 autoReconnectJob = scope.launch {
                     delay(delayMs)
                     if (sessionGeneration.get() == sessionGen && !isAppInBackground) {
-                        reconnectLastSession()
+                        reconnectLastSession(markCurrentFailed = true)
                     }
                 }
             } else {
@@ -1787,7 +1852,10 @@ class RemoteSessionClient(
     }
 
     fun attachFileTransfer() {
-        fileTransferClient.attach { openAuthenticatedSubchannel(SecureChannelPurpose.FILE) }
+        fileTransferClient.attach(
+            opener = { openAuthenticatedSubchannel(SecureChannelPurpose.FILE) },
+            onRecoverSession = { recoverControlSessionForSubchannel() }
+        )
     }
 
     // MARK: - Subchannel Opener & Tickets
