@@ -6,32 +6,32 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- Main cobalt-to-azure diagonal brand gradient -->
+    <!-- Main cobalt-to-azure diagonal brand gradient mapped to Android 72dp visible crop (18..90) for 1:1 parity with iOS 1.0.51 Liquid Glass -->
     <path android:pathData="M0,0 L108,0 L108,108 L0,108 Z">
         <aapt:attr name="android:fillColor">
             <gradient
-                android:startX="6"
-                android:startY="4"
-                android:endX="102"
-                android:endY="104"
+                android:startX="28.8"
+                android:startY="21.6"
+                android:endX="79.2"
+                android:endY="86.4"
                 android:type="linear">
-                <item android:color="#0A33B8" android:offset="0.0" />
-                <item android:color="#0073FF" android:offset="0.52" />
-                <item android:color="#00C4FF" android:offset="1.0" />
+                <item android:color="#1059F0" android:offset="0.0" />
+                <item android:color="#008AFF" android:offset="0.52" />
+                <item android:color="#00B4FF" android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>
 
-    <!-- Subtle top-left specular sheen -->
+    <!-- Subtle top-left Liquid Glass specular sheen -->
     <path android:pathData="M0,0 L108,0 L108,108 L0,108 Z">
         <aapt:attr name="android:fillColor">
             <gradient
-                android:centerX="26"
-                android:centerY="20"
-                android:gradientRadius="68"
+                android:centerX="34"
+                android:centerY="28"
+                android:gradientRadius="56"
                 android:type="radial">
-                <item android:color="#3D7CE8FF" android:offset="0.0" />
-                <item android:color="#007CE8FF" android:offset="1.0" />
+                <item android:color="#338CEEFF" android:offset="0.0" />
+                <item android:color="#008CEEFF" android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>
@@ -40,12 +40,12 @@
     <path android:pathData="M0,0 L108,0 L108,108 L0,108 Z">
         <aapt:attr name="android:fillColor">
             <gradient
-                android:centerX="94"
-                android:centerY="98"
-                android:gradientRadius="58"
+                android:centerX="84"
+                android:centerY="88"
+                android:gradientRadius="52"
                 android:type="radial">
-                <item android:color="#2E031A5E" android:offset="0.0" />
-                <item android:color="#00031A5E" android:offset="1.0" />
+                <item android:color="#2405247A" android:offset="0.0" />
+                <item android:color="#0005247A" android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>
