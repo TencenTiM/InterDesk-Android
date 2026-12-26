@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.InterDesk" parent="android:Theme.Material.NoActionBar">
+    <style name="Theme.ArcDeck" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#FF0D1117</item>
     </style>
 </resources>

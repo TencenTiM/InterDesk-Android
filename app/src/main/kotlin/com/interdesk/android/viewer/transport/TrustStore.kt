@@ -71,7 +71,25 @@ sealed class TrustEvaluation {
 class TrustStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
-        appContext.getSharedPreferences("interdesk_trust_store_v1", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("arcdeck_trust_store_v1", Context.MODE_PRIVATE).also { current ->
+            if (current.all.isEmpty()) {
+                val legacy = appContext.getSharedPreferences("interdesk_trust_store_v1", Context.MODE_PRIVATE)
+                if (legacy.all.isNotEmpty()) {
+                    val editor = current.edit()
+                    for ((k, v) in legacy.all) {
+                        when (v) {
+                            is Boolean -> editor.putBoolean(k, v)
+                            is Int -> editor.putInt(k, v)
+                            is Long -> editor.putLong(k, v)
+                            is Float -> editor.putFloat(k, v)
+                            is String -> editor.putString(k, v)
+                            is Set<*> -> @Suppress("UNCHECKED_CAST") editor.putStringSet(k, v as Set<String>)
+                        }
+                    }
+                    editor.apply()
+                }
+            }
+        }
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
 

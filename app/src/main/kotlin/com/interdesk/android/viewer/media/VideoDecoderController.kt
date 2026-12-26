@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.view.Surface
 import com.interdesk.protocol.AnnexBParser
+import com.interdesk.protocol.Av1ObuParser
 import com.interdesk.protocol.VideoCodecFlag
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -163,6 +164,74 @@ class VideoDecoderController {
                 cachedLastKeyFramePayload = payload.copyOf()
             }
             renderJpegLocked(activeSurface, payload)
+            return
+        }
+
+        if (codecFlag.isAv1) {
+            val mime = "video/av01"
+            val seqObu = Av1ObuParser.extractSequenceHeaderObu(payload)
+            val isKeyFrame = seqObu != null
+            if (saveAsCachedKeyFrame && isKeyFrame && payload.size <= 4 * 1024 * 1024) {
+                cachedLastKeyFrameFlag = codecFlag
+                cachedLastKeyFramePayload = payload.copyOf()
+            }
+
+            var justReconfigured = false
+            if (seqObu != null) {
+                val newAv1C = Av1ObuParser.buildAv1CConfigurationRecord(seqObu)
+                val configChanged = cachedConfigBytes == null || !cachedConfigBytes!!.contentEquals(newAv1C)
+                cachedConfigBytes = newAv1C
+                if (codec == null || currentMime != mime || configChanged) {
+                    reconfigureCodecLocked(mime, activeSurface, newAv1C)
+                    waitingForKeyFrame = true
+                    justReconfigured = true
+                }
+            } else if (codec == null || currentMime != mime) {
+                if (cachedConfigBytes != null && (currentMime == mime || currentMime == null)) {
+                    reconfigureCodecLocked(mime, activeSurface, cachedConfigBytes!!)
+                    justReconfigured = true
+                } else {
+                    requestKeyFrameThrottledLocked(force = false)
+                    return
+                }
+            }
+
+            if (waitingForKeyFrame) {
+                if (!isKeyFrame) {
+                    requestKeyFrameThrottledLocked(force = false)
+                    return
+                }
+                waitingForKeyFrame = false
+            }
+
+            val dec = codec ?: return
+            val nowMs = SystemClock.elapsedRealtime()
+            val isSparseOrFirst = needsSurfaceFrame || justReconfigured || isKeyFrame || (nowMs - lastSubmittedFrameMs > 90L)
+            lastSubmittedFrameMs = nowMs
+
+            try {
+                val inIdx = dec.dequeueInputBuffer(8_000)
+                if (inIdx >= 0) {
+                    val inBuf: ByteBuffer? = dec.getInputBuffer(inIdx)
+                    if (inBuf != null) {
+                        inBuf.clear()
+                        if (payload.size <= inBuf.capacity()) {
+                            inBuf.put(payload)
+                            presentationUs += 8_333L
+                            val flags = if (isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                            dec.queueInputBuffer(inIdx, 0, payload.size, presentationUs, flags)
+                        } else {
+                            dec.queueInputBuffer(inIdx, 0, 0, 0, 0)
+                        }
+                    }
+                }
+                drainOutputLocked(dec, waitForOutput = isSparseOrFirst)
+            } catch (_: Exception) {
+                releaseCodecLocked()
+                waitingForKeyFrame = true
+                needsSurfaceFrame = true
+                requestKeyFrameThrottledLocked(force = true)
+            }
             return
         }
 
@@ -318,7 +387,13 @@ class VideoDecoderController {
                 }
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
             }
-            val dec = MediaCodec.createDecoderByType(mime)
+            val dec = if (mime.equals("video/av01", ignoreCase = true)) {
+                val hwName = AndroidDeviceCapabilities.hardwareAv1DecoderName()
+                if (!hwName.isNullOrBlank()) MediaCodec.createByCodecName(hwName)
+                else MediaCodec.createDecoderByType(mime)
+            } else {
+                MediaCodec.createDecoderByType(mime)
+            }
             dec.configure(format, surface, null, 0)
             dec.start()
             codec = dec

@@ -77,7 +77,7 @@ object DeviceIdentityCertificateGenerator {
 
         val certDer = buildCertificateDer(
             deviceId = deviceId,
-            commonName = commonName ?: "InterDesk-Android-${deviceId.take(8)}",
+            commonName = commonName ?: "ArcDeck-Android-${deviceId.take(8)}",
             privateKey = priv,
             publicKey = pub
         )
@@ -158,8 +158,8 @@ object DeviceIdentityCertificateGenerator {
             )
         )
 
-        // Extension 4: SubjectAlternativeName (2.5.29.17, dNSName [2] "intradesk-<deviceId>.local")
-        val sanDnsName = derTlv(0x82, "intradesk-$deviceId.local".toByteArray(StandardCharsets.UTF_8))
+        // Extension 4: SubjectAlternativeName (2.5.29.17, dNSName [2] "arcdeck-<deviceId>.local")
+        val sanDnsName = derTlv(0x82, "arcdeck-$deviceId.local".toByteArray(StandardCharsets.UTF_8))
         val sanExt = derSequence(
             listOf(
                 derOid(longArrayOf(2, 5, 29, 17)),
@@ -706,8 +706,9 @@ object InternetRegistryProtocol {
     }
 
     fun parseRelayEndpointMetadata(message: String?): RelayEndpointMetadata? {
-        val prefix = "INTRADESK_RELAY_ENDPOINTS_V1|"
-        if (message == null || !message.startsWith(prefix)) return null
+        if (message == null) return null
+        val prefixes = listOf("ARCDECK_RELAY_ENDPOINTS_V1|", "INTRADESK_RELAY_ENDPOINTS_V1|")
+        val prefix = prefixes.firstOrNull { message.startsWith(it) } ?: return null
         val body = message.substring(prefix.length)
         val parts = body.split('|')
         if (parts.size != 2) return null

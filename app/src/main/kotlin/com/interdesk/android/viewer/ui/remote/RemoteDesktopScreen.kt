@@ -118,6 +118,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -1211,7 +1212,7 @@ fun RemoteDesktopScreen(coordinator: AppCoordinator) {
 
                     if (showExpandedHud) {
                         Text(
-                            text = state.targetDeviceName.ifBlank { "InterDesk" },
+                            text = state.targetDeviceName.ifBlank { "ArcDeck" },
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = Color.White,
@@ -1567,15 +1568,41 @@ fun RemoteDesktopScreen(coordinator: AppCoordinator) {
                         ) {
                             CircularProgressIndicator(color = InterDeskAccent)
                             Text(
-                                text = state.targetDeviceName.ifBlank { "正在连接远程桌面" },
+                                text = if (state.isHostUpdating) {
+                                    "${state.targetDeviceName.ifBlank { "远端主机" }} · 正在更新"
+                                } else {
+                                    state.targetDeviceName.ifBlank { "正在连接远程桌面" }
+                                },
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = InterDeskTextPrimary
+                                color = InterDeskTextPrimary,
+                                textAlign = TextAlign.Center
                             )
-                            Text(text = phase.status, fontSize = 13.sp, color = InterDeskTextSecondary)
+                            Text(
+                                text = phase.status,
+                                fontSize = 13.sp,
+                                color = InterDeskTextSecondary,
+                                textAlign = TextAlign.Center
+                            )
                             Spacer(modifier = Modifier.height(8.dp))
-                            OutlinedButton(onClick = { coordinator.exitRemoteSession() }) {
-                                Text("取消连接")
+                            if (state.isHostUpdating) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Button(
+                                        onClick = { session.triggerImmediateUpdateReconnect() },
+                                        colors = ButtonDefaults.buttonColors(containerColor = InterDeskAccent)
+                                    ) {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("立即重连")
+                                    }
+                                    OutlinedButton(onClick = { coordinator.exitRemoteSession() }) {
+                                        Text("退出远控")
+                                    }
+                                }
+                            } else {
+                                OutlinedButton(onClick = { coordinator.exitRemoteSession() }) {
+                                    Text("取消连接")
+                                }
                             }
                         }
                     }

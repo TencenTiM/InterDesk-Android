@@ -10,10 +10,12 @@ enum class VideoCodecFlag(val rawValue: UByte, val displayName: String) {
     JPEG_FALLBACK(4u, "JPEG Fallback"),
     HEVC_444_HARDWARE(5u, "HEVC 4:4:4"),
     H264_444_SOFTWARE(6u, "H.264 4:4:4"),
-    PACKED_444(7u, "Packed 4:4:4");
+    PACKED_444(7u, "Packed 4:4:4"),
+    AV1_HARDWARE(9u, "AV1 4:2:0");
 
     val isH264: Boolean get() = this == H264_HARDWARE || this == H264_SOFTWARE
     val isH265: Boolean get() = this == H265_HARDWARE
+    val isAv1: Boolean get() = this == AV1_HARDWARE
     val isJpeg: Boolean get() = this == JPEG || this == JPEG_FALLBACK
 
     companion object {
@@ -214,5 +216,65 @@ object AnnexBParser {
             isKeyFrame = isKeyFrame,
             lengthPrefixedSampleData = sample.toByteArray()
         )
+    }
+}
+
+/**
+ * Low-Overhead AV1 OBU parser for cross-platform FFmpeg -> Android MediaCodec decoding.
+ */
+object Av1ObuParser {
+    private const val OBU_TYPE_SEQUENCE_HEADER = 1
+
+    fun extractSequenceHeaderObu(data: ByteArray): ByteArray? {
+        if (data.isEmpty()) return null
+        var offset = 0
+        while (offset < data.size) {
+            val obuStart = offset
+            val header = data[offset].toInt() and 0xFF
+            offset++
+            if ((header and 0x80) != 0) return null // obu_forbidden_bit must be 0
+
+            val obuType = (header ushr 3) and 0x0F
+            val hasExtension = (header and 0x04) != 0
+            val hasSizeField = (header and 0x02) != 0
+
+            if (hasExtension) {
+                if (offset >= data.size) return null
+                offset++
+            }
+            if (!hasSizeField) return null
+
+            var payloadSize = 0L
+            var lebOk = false
+            for (i in 0 until 8) {
+                if (offset >= data.size) return null
+                val b = data[offset].toInt() and 0xFF
+                offset++
+                payloadSize = payloadSize or ((b and 0x7F).toLong() shl (i * 7))
+                if ((b and 0x80) == 0) {
+                    lebOk = true
+                    break
+                }
+            }
+            if (!lebOk || payloadSize < 0L || payloadSize > (data.size - offset).toLong()) return null
+            val obuEnd = offset + payloadSize.toInt()
+            if (obuType == OBU_TYPE_SEQUENCE_HEADER) {
+                return data.copyOfRange(obuStart, obuEnd)
+            }
+            offset = obuEnd
+        }
+        return null
+    }
+
+    fun containsSequenceHeader(data: ByteArray): Boolean = extractSequenceHeaderObu(data) != null
+
+    fun buildAv1CConfigurationRecord(sequenceHeaderObu: ByteArray): ByteArray {
+        val out = ByteArray(4 + sequenceHeaderObu.size)
+        out[0] = 0x81.toByte()
+        out[1] = 0x08.toByte()
+        out[2] = 0x0C.toByte()
+        out[3] = 0x00.toByte()
+        System.arraycopy(sequenceHeaderObu, 0, out, 4, sequenceHeaderObu.size)
+        return out
     }
 }

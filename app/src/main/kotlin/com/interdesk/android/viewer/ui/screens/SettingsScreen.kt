@@ -1,6 +1,9 @@
 package com.interdesk.android.viewer.ui.screens
 
+import android.content.Intent
 import android.os.Build
+import android.widget.Toast
+import androidx.core.content.FileProvider
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -62,6 +65,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -70,6 +74,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.interdesk.android.viewer.AppCoordinator
 import com.interdesk.android.viewer.BuildConfig
+import com.interdesk.android.viewer.media.AndroidDeviceCapabilities
+import com.interdesk.android.viewer.transport.AndroidDiagnosticSkillExporter
 import com.interdesk.android.viewer.transport.AppAppearanceMode
 import com.interdesk.android.viewer.transport.AppUpdateState
 import com.interdesk.android.viewer.transport.ScreenOrientationPreference
@@ -141,6 +147,9 @@ private fun SettingsMainContent(coordinator: AppCoordinator) {
     var showClearPwdConfirm by remember { mutableStateOf(false) }
 
     val localIdentity = remember { coordinator.trustStore.localDeviceIdentityCertificate() }
+    val context = LocalContext.current
+    val deviceCaps = remember(context) { AndroidDeviceCapabilities.probe(context) }
+    var isExportingSkill by remember { mutableStateOf(false) }
     val ffiAvailable = remember { InterDeskCore.isFfiAvailable }
     val isDark = LocalInterDeskColors.current.isDark
     val cardBorder = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
@@ -341,6 +350,30 @@ private fun SettingsMainContent(coordinator: AppCoordinator) {
                     )
                 }
             )
+            SettingsDivider()
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SettingsSwitchRow(
+                    title = "AV1 硬件解码优先",
+                    checked = prefs.av1HardwareDecodeEnabled && deviceCaps.av1HardwareDecode,
+                    onCheckedChange = { v ->
+                        if (deviceCaps.av1HardwareDecode) {
+                            coordinator.preferences.update { it.copy(av1HardwareDecodeEnabled = v) }
+                        } else {
+                            Toast.makeText(context, "当前设备不支持 AV1 硬件解码，将自动使用 HEVC / H.264", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+                Text(
+                    text = if (deviceCaps.av1HardwareDecode) {
+                        "已检测到硬解器 ${deviceCaps.av1DecoderName}，支持 AV1 的被控端可省约 15%~20% 带宽"
+                    } else {
+                        "当前设备无 AV1 硬解器，将自动无感使用 HEVC / H.264"
+                    },
+                    fontSize = 11.5.sp,
+                    color = InterDeskTextSecondary,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
+                )
+            }
             SettingsDivider()
             SettingsPickerRow(
                 title = "目标帧率",
@@ -545,11 +578,75 @@ private fun SettingsMainContent(coordinator: AppCoordinator) {
                 checked = prefs.autoCheckUpdates,
                 onCheckedChange = { v -> coordinator.preferences.update { it.copy(autoCheckUpdates = v) } }
             )
+            SettingsDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("本机硬件解码能力", fontSize = 14.sp, color = InterDeskTextPrimary)
+                    Text(
+                        text = "${deviceCaps.maxRefreshRateHz}Hz · MediaCodec (${deviceCaps.supportedHardwareDecodeSummary})",
+                        fontSize = 12.sp,
+                        color = InterDeskTextSecondary
+                    )
+                }
+            }
+            SettingsDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !isExportingSkill) {
+                        isExportingSkill = true
+                        Thread {
+                            val result = runCatching {
+                                AndroidDiagnosticSkillExporter.exportDiagnosticSkillZip(context, coordinator)
+                            }
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                isExportingSkill = false
+                                result.onSuccess { zipFile ->
+                                    val uri = FileProvider.getUriForFile(
+                                        context,
+                                        "${BuildConfig.APPLICATION_ID}.fileprovider",
+                                        zipFile
+                                    )
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/zip"
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        putExtra(Intent.EXTRA_SUBJECT, zipFile.name)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "导出脱敏诊断 Skill 包"))
+                                }.onFailure { err ->
+                                    Toast.makeText(context, "导出失败：${err.message}", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }.start()
+                    }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isExportingSkill) "正在打包脱敏诊断 Skill…" else "一键导出脱敏诊断 Skill 包 (.zip)",
+                    fontSize = 14.sp,
+                    color = InterDeskAccent,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = InterDeskTextSecondary.copy(alpha = 0.65f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
 
         // Minimal Footer
         Text(
-            text = "InterDesk v${BuildConfig.VERSION_NAME} · ${Build.MODEL} · ${if (ffiAvailable) "Rust Core v${InterDeskCore.protocolVersion}" else "TLS/UDP"} · ID ${localIdentity.deviceId.take(8)}",
+            text = "ArcDeck v${BuildConfig.VERSION_NAME} · ${Build.MODEL} · ${if (ffiAvailable) "Rust Core v${InterDeskCore.protocolVersion}" else "TLS/UDP"} · ID ${localIdentity.deviceId.take(8)}",
             fontSize = 11.sp,
             color = InterDeskTextSecondary.copy(alpha = 0.7f),
             textAlign = TextAlign.Center,

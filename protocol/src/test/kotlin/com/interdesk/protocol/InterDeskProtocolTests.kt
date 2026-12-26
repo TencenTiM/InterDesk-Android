@@ -925,4 +925,44 @@ class InterDeskProtocolTests {
         assertEquals("ccvcv.top", CloudAccountProtocol.formatServerAddressForInput("https://ccvcv.top:39723"))
         assertEquals(240, ExtendedMouseWheelPolicy.scaleWheelDelta(120, 200))
     }
+
+    @Test
+    fun test25_arcDeckDualStackAndAv1ProtocolCompatibility() = runTest {
+        // 1. LAN discovery dual-stack parsing
+        val newAdv = LanDiscoveryProtocol.parse("ARC_DECK:WorkPC|Windows%2011|3|abc1234567890def|eth0|Ethernet|k1")
+        val altAdv = LanDiscoveryProtocol.parse("ARCDECK:WorkPC|Windows%2011|3|abc1234567890def|eth0|Ethernet|k1")
+        val oldAdv = LanDiscoveryProtocol.parse("INTRA_DESK:WorkPC|Windows%2011|3|abc1234567890def|eth0|Ethernet|k1")
+        assertEquals("WorkPC", newAdv?.deviceName)
+        assertEquals(newAdv, altAdv)
+        assertEquals(newAdv, oldAdv)
+
+        // 2. Relay endpoint metadata dual-stack parsing
+        val newMeta = InternetRegistryProtocol.parseRelayEndpointMetadata("ARCDECK_RELAY_ENDPOINTS_V1|1.2.3.4|5.6.7.8")
+        val oldMeta = InternetRegistryProtocol.parseRelayEndpointMetadata("INTRADESK_RELAY_ENDPOINTS_V1|1.2.3.4|5.6.7.8")
+        assertEquals(RelayEndpointMetadata("1.2.3.4", "5.6.7.8"), newMeta)
+        assertEquals(newMeta, oldMeta)
+
+        // 3. Dual-stack ALPN order
+        assertArrayEquals(arrayOf("arcdeck-control/1", "intradesk-control/1"), SecureChannelPurpose.CONTROL.supportedAlpns)
+
+        // 4. ArcDeck cert CN/SAN with preserved OID
+        val devId = "aabbccdd11223344aabbccdd11223344"
+        val cert = DeviceIdentityCertificateGenerator.generate(devId)
+        val inspected = DeviceCertificateInspector.inspect(cert.certificateDer)
+        assertEquals(devId, inspected.deviceId)
+        val certStr = String(cert.certificateDer, Charsets.ISO_8859_1)
+        assertTrue(certStr.contains("ArcDeck-Android-aabbccdd"))
+        assertTrue(certStr.contains("arcdeck-$devId.local"))
+
+        // 5. AV1 capability cmd=221/222 + OBU sequence header + CodecFlag=9
+        val capMock = MockByteStream(byteArrayOf(221.toByte(), 254.toByte()))
+        assertEquals(ControlServerEvent.ServerAv1Capability, ControlServerEventParser.readNextEvent(capMock))
+        assertEquals(ControlServerEvent.ServerDisconnected, ControlServerEventParser.readNextEvent(capMock))
+        assertArrayEquals(byteArrayOf(222.toByte()), ControlCommandEncoder.enableAv1Decode())
+        val seqObu = byteArrayOf(0x0A, 0x03, 0x00, 0x00, 0x04)
+        val av1Key = seqObu + byteArrayOf(0x32, 0x02, 0xAA.toByte(), 0xBB.toByte())
+        assertArrayEquals(seqObu, Av1ObuParser.extractSequenceHeaderObu(av1Key))
+        val tcpFrame = TcpVideoV1Frame(VideoCodecFlag.AV1_HARDWARE, 0u, av1Key)
+        assertEquals(tcpFrame, TcpVideoV1Frame.read(MockByteStream(tcpFrame.encode())))
+    }
 }

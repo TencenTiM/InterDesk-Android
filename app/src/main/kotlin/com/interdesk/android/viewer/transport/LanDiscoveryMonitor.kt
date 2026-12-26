@@ -119,7 +119,7 @@ class LanDiscoveryMonitor(context: Context) {
         listenJob = scope.launch {
             val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val lock = runCatching {
-                wifiManager?.createMulticastLock("InterDeskLanDiscovery")?.apply {
+                wifiManager?.createMulticastLock("ArcDeckLanDiscovery")?.apply {
                     setReferenceCounted(false)
                     acquire()
                 }

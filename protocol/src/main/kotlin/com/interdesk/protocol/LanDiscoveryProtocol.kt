@@ -32,10 +32,13 @@ data class LanDiscoveryAdvertisement(
     val discoveryKey: String = ""
 )
 
-/** Parses and serializes UDP 50000 `INTRA_DESK:` LAN advertisements (`Network/LanDiscoveryProtocol.cs`). */
+/** Parses and serializes UDP 50000 LAN advertisements (dual-stack: `ARC_DECK:` / `ARCDECK:` and legacy `INTRA_DESK:`). */
 object LanDiscoveryProtocol {
     const val DISCOVERY_PORT: Int = 50000
-    const val PREFIX: String = "INTRA_DESK:"
+    const val ARCDECK_PREFIX: String = "ARC_DECK:"
+    const val LEGACY_PREFIX: String = "INTRA_DESK:"
+    const val PREFIX: String = LEGACY_PREFIX
+    val SUPPORTED_PREFIXES: List<String> = listOf(ARCDECK_PREFIX, "ARCDECK:", LEGACY_PREFIX)
 
     fun serialize(advertisement: LanDiscoveryAdvertisement): String {
         val parts = listOf(
@@ -51,8 +54,8 @@ object LanDiscoveryProtocol {
     }
 
     fun parse(message: String): LanDiscoveryAdvertisement? {
-        if (!message.startsWith(PREFIX)) return null
-        val body = message.substring(PREFIX.length)
+        val matchedPrefix = SUPPORTED_PREFIXES.firstOrNull { message.startsWith(it) } ?: return null
+        val body = message.substring(matchedPrefix.length)
         val parts = body.split('|')
         val rawName = parts.firstOrNull() ?: return null
         if (rawName.isEmpty()) return null

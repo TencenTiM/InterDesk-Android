@@ -5,14 +5,19 @@ import java.util.UUID
 enum class SecureChannelPurpose(
     val rawValue: UByte,
     val alpn: String,
+    val arcDeckAlpn: String,
     val targetHost: String,
     val defaultPort: Int
 ) {
-    CONTROL(1u, "intradesk-control/1", "intradesk-control", 50002),
-    VIDEO(2u, "intradesk-video/1", "intradesk-video", 50001),
-    FILE(3u, "intradesk-file/1", "intradesk-file", 50003),
-    CLIPBOARD(4u, "intradesk-clipboard/1", "intradesk-clipboard", 50004),
-    AUDIO(5u, "intradesk-audio/1", "intradesk-audio", 50006);
+    CONTROL(1u, "intradesk-control/1", "arcdeck-control/1", "intradesk-control", 50002),
+    VIDEO(2u, "intradesk-video/1", "arcdeck-video/1", "intradesk-video", 50001),
+    FILE(3u, "intradesk-file/1", "arcdeck-file/1", "intradesk-file", 50003),
+    CLIPBOARD(4u, "intradesk-clipboard/1", "arcdeck-clipboard/1", "intradesk-clipboard", 50004),
+    AUDIO(5u, "intradesk-audio/1", "arcdeck-audio/1", "intradesk-audio", 50006);
+
+    /** Dual-stack ordered ALPN list offered in TLS ClientHello (`arcdeck` preferred, `intradesk` fallback). */
+    val supportedAlpns: Array<String>
+        get() = arrayOf(arcDeckAlpn, alpn)
 
     companion object {
         fun fromRaw(raw: UByte): SecureChannelPurpose? = entries.firstOrNull { it.rawValue == raw }

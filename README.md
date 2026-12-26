@@ -1,6 +1,8 @@
-# InterDesk Android
+# ArcDeck Android
 
-InterDesk 原生高性能 Android 远程桌面客户端，基于 Kotlin、Jetpack Compose（Material 3）、MediaCodec 硬件解码与 Rust 传输内核构建，面向低延迟、高刷新率与跨平台一致交互体验。
+ArcDeck 原生高性能 Android 远程桌面客户端，基于 Kotlin、Jetpack Compose（Material 3）、MediaCodec 硬件解码与 Rust 传输内核构建，面向低延迟、高刷新率与跨平台一致交互体验。
+
+> 对外品牌名为 **ArcDeck**；为保障旧版覆盖升级、本地信任存储与跨端协议兼容，内部包名（`com.interdesk.android.viewer`）及模块命名暂保持不变。
 
 ## 核心特性
 
@@ -14,7 +16,7 @@ InterDesk 原生高性能 Android 远程桌面客户端，基于 Kotlin、Jetpac
 ## 模块结构
 
 - `:app` — Jetpack Compose UI、远控会话与手势引擎、`MediaCodec` / 音频管线、本地存储与前台服务。
-- `:protocol` — InterDesk 二进制帧编解码、TLS 握手、剪贴板/输入/设备配置/远端应用协议模型与单元测试。
+- `:protocol` — ArcDeck 跨端二进制帧编解码、TLS 握手、剪贴板/输入/设备配置/远端应用/AV1 协议模型与单元测试。
 - `:rustcore` — Rust 核心网络与媒体加速库（JNI / NDK 集成）。
 
 ## 构建说明

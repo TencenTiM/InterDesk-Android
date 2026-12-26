@@ -511,6 +511,7 @@ sealed class ControlServerEvent {
         val scheduledTargetBps: Long,
         val scheduledCeilingBps: Long
     ) : ControlServerEvent()
+    data object ServerAv1Capability : ControlServerEvent()
     data object ServerUpdateComplete : ControlServerEvent()
     data object ServerUpdating : ControlServerEvent()
     data object ServerDisconnected : ControlServerEvent()
@@ -835,6 +836,8 @@ object ControlCommandEncoder {
         return writer.toByteArray()
     }
 
+    fun enableAv1Decode(): ByteArray = byteArrayOf(222.toByte())
+
     fun gracefulDisconnect(): ByteArray = byteArrayOf(255.toByte())
 }
 
@@ -1051,6 +1054,7 @@ object ControlServerEventParser {
                 }.getOrDefault(emptyList())
                 ControlServerEvent.InstalledApps(apps)
             }
+            221 -> ControlServerEvent.ServerAv1Capability
             251 -> ControlServerEvent.PowerOrSessionEvent(stream.readUByte())
             252 -> ControlServerEvent.ServerUpdateComplete
             253 -> ControlServerEvent.ServerUpdating

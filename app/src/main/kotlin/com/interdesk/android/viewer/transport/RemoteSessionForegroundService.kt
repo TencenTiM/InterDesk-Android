@@ -22,7 +22,7 @@ class RemoteSessionForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val title = intent?.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "InterDesk 远控会话运行中" }
+        val title = intent?.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "ArcDeck 远控会话运行中" }
         val text = intent?.getStringExtra(EXTRA_TEXT).orEmpty().ifBlank { "保持远程连接与后台快速恢复" }
         val notification = buildNotification(title, text)
         runCatching {
@@ -47,6 +47,7 @@ class RemoteSessionForegroundService : Service() {
 
     private fun buildNotification(title: String, text: String): Notification {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
         val channel = NotificationChannel(
             CHANNEL_ID,
             "远控会话保活",
@@ -77,10 +78,11 @@ class RemoteSessionForegroundService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "interdesk_remote_session"
+        private const val CHANNEL_ID = "arcdeck_remote_session"
+        private const val LEGACY_CHANNEL_ID = "interdesk_remote_session"
         private const val NOTIFICATION_ID = 50002
-        private const val ACTION_START = "com.interdesk.android.viewer.START_SESSION_SERVICE"
-        private const val ACTION_STOP = "com.interdesk.android.viewer.STOP_SESSION_SERVICE"
+        private const val ACTION_START = "com.arcdeck.android.viewer.START_SESSION_SERVICE"
+        private const val ACTION_STOP = "com.arcdeck.android.viewer.STOP_SESSION_SERVICE"
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_TEXT = "text"
 

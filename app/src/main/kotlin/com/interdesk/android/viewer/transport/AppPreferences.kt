@@ -193,6 +193,7 @@ data class PreferencesSnapshot(
     val appearanceMode: AppAppearanceMode = AppAppearanceMode.SYSTEM,
     val internetSettings: InternetServiceSettings = InternetServiceSettings(),
     val defaultDecoderMode: VideoDecoderMode = VideoDecoderMode.H264_HARDWARE,
+    val av1HardwareDecodeEnabled: Boolean = true,
     val defaultTargetFps: Int = 60,
     val defaultQualityPreset: VideoQualityPreset = VideoQualityPreset.AUTO,
     val defaultTransportMode: VideoTransportMode = VideoTransportMode.SECURE_UDP,
@@ -223,7 +224,14 @@ data class PreferencesSnapshot(
 
 class AppPreferences(context: Context) {
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences("interdesk_prefs_v1", Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences("arcdeck_prefs_v1", Context.MODE_PRIVATE).also { current ->
+            if (current.all.isEmpty()) {
+                val legacy = context.applicationContext.getSharedPreferences("interdesk_prefs_v1", Context.MODE_PRIVATE)
+                if (legacy.all.isNotEmpty()) {
+                    copySharedPreferences(legacy, current)
+                }
+            }
+        }
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private val _state = MutableStateFlow(loadInitial())
@@ -248,6 +256,7 @@ class AppPreferences(context: Context) {
             internetSettings = wan,
             defaultDecoderMode = VideoDecoderMode.fromRaw(prefs.getInt(KEY_DECODER_MODE, VideoDecoderMode.H264_HARDWARE.rawValue))
                 ?: VideoDecoderMode.H264_HARDWARE,
+            av1HardwareDecodeEnabled = prefs.getBoolean(KEY_AV1_HW_DECODE, true),
             defaultTargetFps = prefs.getInt(KEY_TARGET_FPS, 60),
             defaultQualityPreset = VideoQualityPreset.fromRaw(prefs.getInt(KEY_QUALITY_PRESET, 0)),
             defaultTransportMode = VideoTransportMode.entries.getOrElse(prefs.getInt(KEY_TRANSPORT_MODE, 0)) {
@@ -297,6 +306,7 @@ class AppPreferences(context: Context) {
             .putInt(KEY_APPEARANCE_MODE, s.appearanceMode.rawValue)
             .putString(KEY_INTERNET_SETTINGS, json.encodeToString(s.internetSettings))
             .putInt(KEY_DECODER_MODE, s.defaultDecoderMode.rawValue)
+            .putBoolean(KEY_AV1_HW_DECODE, s.av1HardwareDecodeEnabled)
             .putInt(KEY_TARGET_FPS, s.defaultTargetFps)
             .putInt(KEY_QUALITY_PRESET, s.defaultQualityPreset.rawValue)
             .putInt(KEY_TRANSPORT_MODE, s.defaultTransportMode.ordinal)
@@ -330,6 +340,7 @@ class AppPreferences(context: Context) {
         private const val KEY_APPEARANCE_MODE = "appearance_mode_v1"
         private const val KEY_INTERNET_SETTINGS = "internet_settings_v1"
         private const val KEY_DECODER_MODE = "decoder_mode"
+        private const val KEY_AV1_HW_DECODE = "av1_hw_decode_v1"
         private const val KEY_TARGET_FPS = "target_fps"
         private const val KEY_QUALITY_PRESET = "quality_preset"
         private const val KEY_TRANSPORT_MODE = "transport_mode"
@@ -356,5 +367,20 @@ class AppPreferences(context: Context) {
         private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates_v1"
         private const val KEY_IGNORED_UPDATE_TAG = "ignored_update_tag_v1"
         private const val KEY_SHORTCUTS = "custom_shortcuts_v1"
+
+        private fun copySharedPreferences(source: SharedPreferences, dest: SharedPreferences) {
+            val editor = dest.edit()
+            for ((k, v) in source.all) {
+                when (v) {
+                    is Boolean -> editor.putBoolean(k, v)
+                    is Int -> editor.putInt(k, v)
+                    is Long -> editor.putLong(k, v)
+                    is Float -> editor.putFloat(k, v)
+                    is String -> editor.putString(k, v)
+                    is Set<*> -> @Suppress("UNCHECKED_CAST") editor.putStringSet(k, v as Set<String>)
+                }
+            }
+            editor.apply()
+        }
     }
 }

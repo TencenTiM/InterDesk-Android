@@ -260,7 +260,7 @@ fun AppUpdateDialogHost(coordinator: AppCoordinator) {
                 },
                 text = {
                     Text(
-                        text = "InterDesk ${rel.tagName} 已下载完成" +
+                        text = "ArcDeck ${rel.tagName} 已下载完成" +
                             if (!rel.expectedSha256.isNullOrBlank()) "并通过 SHA-256 完整性校验，点击即可覆盖升级安装。"
                             else "，点击即可覆盖升级安装。",
                         fontSize = 13.5.sp,
@@ -307,7 +307,7 @@ fun AppUpdateDialogHost(coordinator: AppCoordinator) {
                 },
                 text = {
                     Text(
-                        text = "请在系统设置中开启「允许安装来自此来源的应用」，授权后返回 InterDesk 将自动继续安装 ${s.release.tagName}。",
+                        text = "请在系统设置中开启「允许安装来自此来源的应用」，授权后返回 ArcDeck 将自动继续安装 ${s.release.tagName}。",
                         fontSize = 13.5.sp,
                         color = InterDeskTextSecondary
                     )

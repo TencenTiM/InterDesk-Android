@@ -206,7 +206,7 @@ class AppUpdateManager(
         _state.value = AppUpdateState.Downloading(release, 0L, release.apkSizeBytes)
 
         downloadJob = scope.launch {
-            val safeName = release.apkName.ifBlank { "InterDesk-Android-${release.versionName}-release.apk" }
+            val safeName = release.apkName.ifBlank { "ArcDeck-Android-${release.versionName}-release.apk" }
                 .replace(Regex("[^a-zA-Z0-9._-]"), "_")
             val finalFile = File(updatesDir, safeName)
             val partFile = File(updatesDir, "$safeName.part")
@@ -333,7 +333,7 @@ class AppUpdateManager(
             readTimeout = 15_000
             setRequestProperty("Accept", "application/vnd.github+json")
             setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-            setRequestProperty("User-Agent", "InterDesk-Android/${BuildConfig.VERSION_NAME}")
+            setRequestProperty("User-Agent", "ArcDeck-Android/${BuildConfig.VERSION_NAME}")
         }
         try {
             val code = conn.responseCode
@@ -358,7 +358,7 @@ class AppUpdateManager(
             AppUpdateRelease(
                 tagName = dto.tagName.trim(),
                 versionName = versionName,
-                title = dto.name.trim().ifEmpty { "InterDesk Android ${dto.tagName.trim()}" },
+                title = dto.name.trim().ifEmpty { "ArcDeck Android ${dto.tagName.trim()}" },
                 releaseNotes = dto.body.trim(),
                 htmlUrl = dto.htmlUrl.ifBlank { "$RELEASES_PAGE_URL/tag/${dto.tagName.trim()}" },
                 publishedAt = dto.publishedAt,
@@ -373,37 +373,45 @@ class AppUpdateManager(
     }
 
     private fun fetchLatestReleaseViaWebRedirect(): AppUpdateRelease? {
-        val conn = (URL("$RELEASES_PAGE_URL/latest").openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            instanceFollowRedirects = false
-            connectTimeout = 10_000
-            readTimeout = 10_000
-            setRequestProperty("User-Agent", "InterDesk-Android/${BuildConfig.VERSION_NAME}")
-        }
-        return try {
-            val loc = conn.getHeaderField("Location").orEmpty()
+        var currentUrl = "$RELEASES_PAGE_URL/latest"
+        for (hop in 0 until 4) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty("User-Agent", "ArcDeck-Android/${BuildConfig.VERSION_NAME}")
+            }
+            val loc = try {
+                conn.getHeaderField("Location").orEmpty()
+            } finally {
+                conn.disconnect()
+            }
+            if (loc.isBlank()) return null
+            val resolved = runCatching { URL(URL(currentUrl), loc).toString() }.getOrDefault(loc)
             val marker = "/releases/tag/"
-            val idx = loc.indexOf(marker)
-            if (idx < 0) return null
-            val tag = loc.substring(idx + marker.length).substringBefore('?').substringBefore('#').trim()
-            if (tag.isBlank()) return null
-            val ver = normalizeVersionName(tag)
-            val apkName = "InterDesk-Android-$ver-release.apk"
-            AppUpdateRelease(
-                tagName = tag,
-                versionName = ver,
-                title = "InterDesk Android $tag",
-                releaseNotes = "检测到新版本 $tag（当前通过 GitHub 备用通道获取）。",
-                htmlUrl = loc,
-                publishedAt = "",
-                apkName = apkName,
-                apkDownloadUrl = "$RELEASES_PAGE_URL/download/$tag/$apkName",
-                apkSizeBytes = 0L,
-                expectedSha256 = null
-            )
-        } finally {
-            conn.disconnect()
+            val idx = resolved.indexOf(marker)
+            if (idx >= 0) {
+                val tag = resolved.substring(idx + marker.length).substringBefore('?').substringBefore('#').trim()
+                if (tag.isBlank()) return null
+                val ver = normalizeVersionName(tag)
+                val apkName = "ArcDeck-Android-$ver-release.apk"
+                return AppUpdateRelease(
+                    tagName = tag,
+                    versionName = ver,
+                    title = "ArcDeck Android $tag",
+                    releaseNotes = "检测到新版本 $tag（当前通过 GitHub 备用通道获取）。",
+                    htmlUrl = resolved,
+                    publishedAt = "",
+                    apkName = apkName,
+                    apkDownloadUrl = "$RELEASES_PAGE_URL/download/$tag/$apkName",
+                    apkSizeBytes = 0L,
+                    expectedSha256 = null
+                )
+            }
+            currentUrl = resolved
         }
+        return null
     }
 
     private fun selectBestApkAsset(assets: List<GitHubReleaseAssetDto>): GitHubReleaseAssetDto? {
@@ -443,7 +451,7 @@ class AppUpdateManager(
                     instanceFollowRedirects = false
                     connectTimeout = 15_000
                     readTimeout = 30_000
-                    setRequestProperty("User-Agent", "InterDesk-Android/${BuildConfig.VERSION_NAME}")
+                    setRequestProperty("User-Agent", "ArcDeck-Android/${BuildConfig.VERSION_NAME}")
                     setRequestProperty("Accept", "application/octet-stream")
                 }
                 val code = c.responseCode
@@ -518,7 +526,7 @@ class AppUpdateManager(
     }
 
     companion object {
-        const val GITHUB_REPO = "TencenTiM/InterDesk-Android"
+        const val GITHUB_REPO = "TencenTiM/ArcDeck-Android"
         const val LATEST_RELEASE_API_URL = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
         const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_REPO/releases"
 

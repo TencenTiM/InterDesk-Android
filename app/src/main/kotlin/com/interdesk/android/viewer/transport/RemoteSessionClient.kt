@@ -182,6 +182,7 @@ data class RemoteSessionUiState(
     val isSingleCursorModeActive: Boolean = false,
     val remoteCursorEmbeddedInVideo: Boolean? = null,
     val remoteCursorVisual: RemoteCursorVisual = RemoteCursorVisual.DEFAULT_ARROW,
+    val isHostUpdating: Boolean = false,
     val pendingPasswordPrompt: PendingPasswordPrompt? = null,
     val pendingTrustPrompt: PendingTrustPrompt? = null,
     val toastMessage: String? = null
@@ -246,6 +247,7 @@ class RemoteSessionClient(
     private var toastJob: Job? = null
     private var foregroundProbeJob: Job? = null
     private var autoReconnectJob: Job? = null
+    private var hostUpdateWaitJob: Job? = null
 
     @Volatile private var currentTarget: RemoteSessionTarget? = null
     @Volatile private var currentMaterial: SecureSessionMaterial? = null
@@ -263,6 +265,11 @@ class RemoteSessionClient(
     @Volatile private var backgroundedAtMs: Long = 0L
     @Volatile private var shouldAutoReconnect: Boolean = false
     @Volatile private var consecutiveAutoReconnects: Int = 0
+    @Volatile private var isHostUpdating: Boolean = false
+    @Volatile private var hostUpdateStartedElapsedMs: Long = 0L
+    @Volatile private var hostUpdateDeadlineElapsedMs: Long = 0L
+    @Volatile private var hostWaitKindLabel: String = "更新"
+    @Volatile private var pendingHostRebootArmedUntilMs: Long = 0L
     private val sessionGeneration = AtomicLong(0L)
     @Volatile private var lastControlActivityMs: Long = 0L
     @Volatile private var lastVideoFrameMs: Long = 0L
@@ -464,8 +471,13 @@ class RemoteSessionClient(
     fun reconnectLastSession(markCurrentFailed: Boolean = false) {
         val target = currentTarget ?: return
         val peerDeviceId = currentPeerIdentity?.deviceId
-        val resolved = onResolveReconnectTarget?.invoke(target, peerDeviceId, markCurrentFailed) ?: target
-        if (resolved != target) {
+        val updatingNow = isHostUpdating && SystemClock.elapsedRealtime() < hostUpdateDeadlineElapsedMs
+        val resolved = onResolveReconnectTarget?.invoke(
+            target,
+            peerDeviceId,
+            markCurrentFailed && !updatingNow
+        ) ?: target
+        if (resolved != target && !updatingNow) {
             val hint = when (resolved) {
                 is RemoteSessionTarget.Lan -> "检测到设备新 IP (${resolved.host})，正在重连…"
                 is RemoteSessionTarget.WanRelay -> "局域网不可达，已自动切换外网重连…"
@@ -479,7 +491,106 @@ class RemoteSessionClient(
                 publicId = (resolved as? RemoteSessionTarget.WanRelay)?.publicId.orEmpty()
             )
         }
-        startConnect(resolved, pwd, lastRememberPassword, useReconnectTicket = currentMaterial != null)
+        if (updatingNow) {
+            // Restarted host process drops old in-memory tickets, so authenticate cleanly via password while keeping session context
+            startConnect(
+                target = resolved,
+                password = pwd,
+                rememberPassword = lastRememberPassword,
+                useReconnectTicket = false,
+                preserveSessionContext = true
+            )
+        } else {
+            startConnect(resolved, pwd, lastRememberPassword, useReconnectTicket = currentMaterial != null)
+        }
+    }
+
+    /** Immediately triggers the next reconnect probe while keeping the active 120s host-update wait budget. */
+    fun triggerImmediateUpdateReconnect() {
+        if (currentTarget == null) return
+        hostUpdateWaitJob?.cancel()
+        hostUpdateWaitJob = null
+        reconnectLastSession(markCurrentFailed = false)
+    }
+
+    private fun beginHostWaitMode(kindLabel: String = "更新", timeoutMs: Long = HOST_UPDATE_WAIT_TIMEOUT_MS) {
+        val now = SystemClock.elapsedRealtime()
+        isHostUpdating = true
+        hostWaitKindLabel = kindLabel
+        hostUpdateStartedElapsedMs = now
+        hostUpdateDeadlineElapsedMs = now + timeoutMs
+        pendingHostRebootArmedUntilMs = 0L
+        // Restarted host process invalidates previous in-memory reconnect tickets
+        currentMaterial = null
+        val remSec = ((timeoutMs + 999L) / 1_000L).toInt()
+        _uiState.update {
+            it.copy(
+                isHostUpdating = true,
+                phase = SessionPhase.Connecting("被控端正在${kindLabel}，等待服务重启后自动重连（剩余 ${remSec}s）…")
+            )
+        }
+    }
+
+    private fun buildHostUpdatingStatusText(attempting: Boolean): String {
+        val remMs = (hostUpdateDeadlineElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+        val remSec = ((remMs + 999L) / 1_000L).toInt()
+        return if (attempting) {
+            "被控端正在${hostWaitKindLabel}，正在检测上线并恢复连接（剩余 ${remSec}s）…"
+        } else {
+            "被控端正在${hostWaitKindLabel}，等待重启完成后自动重连（剩余 ${remSec}s）…"
+        }
+    }
+
+    private fun enterHostUpdateReconnectLoop(expectedGen: Long) {
+        val now = SystemClock.elapsedRealtime()
+        if (!isHostUpdating || now >= hostUpdateDeadlineElapsedMs || currentTarget == null) {
+            isHostUpdating = false
+            hostUpdateDeadlineElapsedMs = 0L
+            RemoteSessionForegroundService.stop(appContext)
+            _uiState.update {
+                it.copy(
+                    isHostUpdating = false,
+                    phase = SessionPhase.Disconnected("等待被控端${hostWaitKindLabel}超时（120 秒），请稍后手动重连。")
+                )
+            }
+            return
+        }
+
+        // Initial 4s grace wait right after host announces update so we don't reconnect to the dying old process
+        val elapsedSinceStart = (now - hostUpdateStartedElapsedMs).coerceAtLeast(0L)
+        val waitSec = if (elapsedSinceStart < 4_000L) 4 else 3
+
+        hostUpdateWaitJob?.cancel()
+        hostUpdateWaitJob = scope.launch {
+            for (i in 0 until waitSec) {
+                if (!isActive || sessionGeneration.get() != expectedGen || !isHostUpdating) return@launch
+                if (SystemClock.elapsedRealtime() >= hostUpdateDeadlineElapsedMs) break
+                _uiState.update {
+                    it.copy(
+                        isHostUpdating = true,
+                        phase = SessionPhase.Connecting(buildHostUpdatingStatusText(attempting = false))
+                    )
+                }
+                delay(1_000L)
+            }
+            if (!isActive || sessionGeneration.get() != expectedGen || !isHostUpdating) return@launch
+            if (SystemClock.elapsedRealtime() >= hostUpdateDeadlineElapsedMs) {
+                isHostUpdating = false
+                hostUpdateDeadlineElapsedMs = 0L
+                RemoteSessionForegroundService.stop(appContext)
+                _uiState.update {
+                    it.copy(
+                        isHostUpdating = false,
+                        phase = SessionPhase.Disconnected("等待被控端${hostWaitKindLabel}超时（120 秒），请稍后手动重连。")
+                    )
+                }
+                return@launch
+            }
+            if (currentTarget is RemoteSessionTarget.WanRelay) {
+                wanRegistry.refreshDirectoryNow()
+            }
+            reconnectLastSession(markCurrentFailed = false)
+        }
     }
 
     /**
@@ -552,10 +663,11 @@ class RemoteSessionClient(
         target: RemoteSessionTarget,
         password: String,
         rememberPassword: Boolean,
-        useReconnectTicket: Boolean
+        useReconnectTicket: Boolean,
+        preserveSessionContext: Boolean = useReconnectTicket
     ) {
         val prevMaterial = if (useReconnectTicket) currentMaterial else null
-        disconnect(sendGracefulClose = false, clearReconnectState = !useReconnectTicket)
+        disconnect(sendGracefulClose = false, clearReconnectState = !preserveSessionContext)
         val gen = sessionGeneration.incrementAndGet()
 
         val prefs = preferences.current
@@ -586,8 +698,16 @@ class RemoteSessionClient(
             is RemoteSessionTarget.WanRelay -> target.displayName.ifEmpty { target.displayAddress }
         }
 
+        val updatingActive = isHostUpdating && SystemClock.elapsedRealtime() < hostUpdateDeadlineElapsedMs
+        val connectingStatus = when {
+            updatingActive -> buildHostUpdatingStatusText(attempting = true)
+            target.isWanRelay -> "正在建立外网加密隧道…"
+            else -> "正在建立 TLS 1.3 加密连接…"
+        }
+
         _uiState.value = RemoteSessionUiState(
-            phase = SessionPhase.Connecting(if (target.isWanRelay) "正在建立外网加密隧道…" else "正在建立 TLS 1.3 加密连接…"),
+            phase = SessionPhase.Connecting(connectingStatus),
+            isHostUpdating = updatingActive,
             targetDeviceName = title,
             isWanRelaySession = target.isWanRelay,
             routeBadge = initBadge,
@@ -638,6 +758,18 @@ class RemoteSessionClient(
         foregroundProbeJob?.cancel()
         val expectedGen = sessionGeneration.get()
         when (_uiState.value.phase) {
+            is SessionPhase.Connecting -> {
+                videoDecoder.resumeFromBackground()
+                if (isHostUpdating && currentTarget != null) {
+                    if (SystemClock.elapsedRealtime() >= hostUpdateDeadlineElapsedMs) {
+                        isHostUpdating = false
+                        hostUpdateDeadlineElapsedMs = 0L
+                        reconnectLastSession(markCurrentFailed = false)
+                    } else if (controlJob?.isActive != true && hostUpdateWaitJob?.isActive != true) {
+                        triggerImmediateUpdateReconnect()
+                    }
+                }
+            }
             is SessionPhase.Disconnected -> {
                 videoDecoder.resumeFromBackground()
                 if (shouldAutoReconnect && currentTarget != null) {
@@ -720,6 +852,8 @@ class RemoteSessionClient(
         foregroundProbeJob = null
         autoReconnectJob?.cancel()
         autoReconnectJob = null
+        hostUpdateWaitJob?.cancel()
+        hostUpdateWaitJob = null
         pingJob?.cancel()
         pingJob = null
         videoJob?.cancel()
@@ -775,15 +909,28 @@ class RemoteSessionClient(
             audioTicketPool.clear()
         }
         videoDecoder.reset()
-        RemoteSessionForegroundService.stop(appContext)
+        if (clearReconnectState || !isHostUpdating) {
+            RemoteSessionForegroundService.stop(appContext)
+        }
 
         if (clearReconnectState) {
             shouldAutoReconnect = false
             consecutiveAutoReconnects = 0
+            isHostUpdating = false
+            hostUpdateStartedElapsedMs = 0L
+            hostUpdateDeadlineElapsedMs = 0L
+            pendingHostRebootArmedUntilMs = 0L
             currentMaterial = null
             currentPeerIdentity = null
             totalBytes.set(0)
-            _uiState.update { it.copy(phase = SessionPhase.Idle, pendingPasswordPrompt = null, pendingTrustPrompt = null) }
+            _uiState.update {
+                it.copy(
+                    phase = SessionPhase.Idle,
+                    isHostUpdating = false,
+                    pendingPasswordPrompt = null,
+                    pendingTrustPrompt = null
+                )
+            }
         }
     }
 
@@ -798,11 +945,15 @@ class RemoteSessionClient(
     ) {
         try {
             if (target.isWanRelay) {
-                _uiState.update { it.copy(phase = SessionPhase.Connecting("正在校验外网信令服务…")) }
-                if (!wanRegistry.ensureHealthyOnline(6_000L)) {
+                if (!isHostUpdating) {
+                    _uiState.update { it.copy(phase = SessionPhase.Connecting("正在校验外网信令服务…")) }
+                }
+                if (!wanRegistry.ensureHealthyOnline(if (isHostUpdating) 4_000L else 6_000L)) {
                     throw InterDeskProtocolException.InvalidPayload("外网信令服务器未在线，请先在设置中检查配置。")
                 }
-                _uiState.update { it.copy(phase = SessionPhase.Connecting("正在建立外网加密中继隧道…")) }
+                if (!isHostUpdating) {
+                    _uiState.update { it.copy(phase = SessionPhase.Connecting("正在建立外网加密中继隧道…")) }
+                }
             }
 
             val control = openSecureChannel(target, SecureChannelPurpose.CONTROL, expectedIdentity = null)
@@ -813,7 +964,13 @@ class RemoteSessionClient(
             controlConn = control
             currentPeerIdentity = control.peerIdentity
 
-            _uiState.update { it.copy(phase = SessionPhase.Connecting("正在交换设备证书…")) }
+            _uiState.update {
+                it.copy(
+                    phase = SessionPhase.Connecting(
+                        if (isHostUpdating) "被控端已重启上线，正在恢复远程会话…" else "正在交换设备证书…"
+                    )
+                )
+            }
             val hello = SecureControlProtocol.readServerHello(control)
             if (!hello.deviceId.equals(control.peerIdentity.deviceId, ignoreCase = true) ||
                 RemoteDeviceCertificateIdentity.normalizeFingerprint(hello.fingerprint) != control.peerIdentity.normalizedFingerprint
@@ -944,6 +1101,12 @@ class RemoteSessionClient(
                 ControlCommandEncoder.activateSession()
             control.send(initBatch)
 
+            val wasHostUpdating = isHostUpdating
+            val completedWaitKind = hostWaitKindLabel
+            isHostUpdating = false
+            hostUpdateStartedElapsedMs = 0L
+            hostUpdateDeadlineElapsedMs = 0L
+            pendingHostRebootArmedUntilMs = 0L
             lastControlActivityMs = SystemClock.elapsedRealtime()
             lastVideoFrameMs = lastControlActivityMs
             consecutiveAutoReconnects = 0
@@ -952,12 +1115,16 @@ class RemoteSessionClient(
             _uiState.update {
                 it.copy(
                     phase = SessionPhase.Connected,
+                    isHostUpdating = false,
                     hostSupportsSystemAudio = authResult.supportsSystemAudio,
                     latencyMs = if (!target.isWanRelay) control.initialTcpRttMs else it.latencyMs
                 )
             }
             RemoteSessionForegroundService.start(appContext, deviceName)
             fileTransferClient.onSessionRestored()
+            if (wasHostUpdating) {
+                showToast("被控端${completedWaitKind}完成，已自动恢复连接")
+            }
 
             startPingLoop(control)
             startVideoReceiver(target, material, control.peerIdentity)
@@ -969,14 +1136,33 @@ class RemoteSessionClient(
                 if (sessionGeneration.get() != sessionGen) break
                 lastControlActivityMs = SystemClock.elapsedRealtime()
                 handleControlEvent(event, control, target)
-                if (event is ControlServerEvent.ServerDisconnected) {
-                    shouldAutoReconnect = false
-                    _uiState.update { it.copy(phase = SessionPhase.Disconnected("被控端已主动断开连接。")) }
-                    break
-                }
                 if (event is ControlServerEvent.ServerUpdating) {
+                    beginHostWaitMode(kindLabel = "更新", timeoutMs = HOST_UPDATE_WAIT_TIMEOUT_MS)
+                    continue
+                }
+                if (event is ControlServerEvent.ServerUpdateComplete) {
+                    if (isHostUpdating) {
+                        isHostUpdating = false
+                        hostUpdateStartedElapsedMs = 0L
+                        hostUpdateDeadlineElapsedMs = 0L
+                        _uiState.update { it.copy(isHostUpdating = false, phase = SessionPhase.Connected) }
+                        requestKeyFrame()
+                        showToast("被控端更新已完成")
+                    }
+                    continue
+                }
+                if (event is ControlServerEvent.ServerDisconnected) {
+                    if (!isHostUpdating && pendingHostRebootArmedUntilMs > SystemClock.elapsedRealtime()) {
+                        beginHostWaitMode(kindLabel = "重启", timeoutMs = HOST_UPDATE_WAIT_TIMEOUT_MS)
+                    }
+                    if (isHostUpdating) {
+                        // Host stops its service right after sending ServerUpdating (253); enter 120s update-wait poll loop!
+                        enterHostUpdateReconnectLoop(sessionGen)
+                        return
+                    }
                     shouldAutoReconnect = false
-                    _uiState.update { it.copy(phase = SessionPhase.Disconnected("被控端正在升级，连接已断开。")) }
+                    RemoteSessionForegroundService.stop(appContext)
+                    _uiState.update { it.copy(phase = SessionPhase.Disconnected("被控端已主动断开连接。")) }
                     break
                 }
             }
@@ -987,9 +1173,27 @@ class RemoteSessionClient(
             if (sessionGeneration.get() != sessionGen || !currentCoroutineContext().isActive) {
                 return
             }
-            android.util.Log.e("InterDeskSession", "runSession error (${e::class.java.simpleName}): ${e.message}", e)
+            android.util.Log.e("ArcDeckSession", "runSession error (${e::class.java.simpleName}): ${e.message}", e)
             val fatalAuth = e is InterDeskProtocolException.AuthenticationFailed ||
                 e is InterDeskProtocolException.CertificateInvalid
+            if (!isHostUpdating && !fatalAuth && pendingHostRebootArmedUntilMs > SystemClock.elapsedRealtime()) {
+                beginHostWaitMode(kindLabel = "重启", timeoutMs = HOST_UPDATE_WAIT_TIMEOUT_MS)
+            }
+            if (isHostUpdating) {
+                if (!fatalAuth && SystemClock.elapsedRealtime() < hostUpdateDeadlineElapsedMs) {
+                    enterHostUpdateReconnectLoop(sessionGen)
+                } else {
+                    val timedOutKind = hostWaitKindLabel
+                    isHostUpdating = false
+                    hostUpdateStartedElapsedMs = 0L
+                    hostUpdateDeadlineElapsedMs = 0L
+                    RemoteSessionForegroundService.stop(appContext)
+                    val reason = if (fatalAuth) (e.message ?: "被控端${timedOutKind}后认证失败")
+                    else "等待被控端${timedOutKind}超时（120 秒），请稍后手动重连。"
+                    _uiState.update { it.copy(isHostUpdating = false, phase = SessionPhase.Disconnected(reason)) }
+                }
+                return
+            }
             if (!fatalAuth && !isAppInBackground && currentMaterial == null && !didInitialRouteFallback &&
                 target is RemoteSessionTarget.Lan
             ) {
@@ -1143,6 +1347,16 @@ class RemoteSessionClient(
                         pendingLaunchApp = null
                         launchRemoteApp(appToLaunch)
                     }
+                }
+            }
+            is ControlServerEvent.ServerAv1Capability -> {
+                if (preferences.current.av1HardwareDecodeEnabled &&
+                    com.interdesk.android.viewer.media.AndroidDeviceCapabilities.isAv1HardwareDecodeSupported()
+                ) {
+                    control.sendFireAndForget(ControlCommandEncoder.enableAv1Decode())
+                    android.util.Log.i("ArcDeckSession", "AV1 capability handshake succeeded, sent cmd=222")
+                } else {
+                    android.util.Log.i("ArcDeckSession", "Host supports AV1, keeping HEVC/H.264 (pref or hardware unsupported)")
                 }
             }
             is ControlServerEvent.InstalledApps -> {
@@ -1692,7 +1906,7 @@ class RemoteSessionClient(
                             lastSyncedClipboardText = text
                             runCatching {
                                 val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("InterDesk", text))
+                                cm?.setPrimaryClip(ClipData.newPlainText("ArcDeck", text))
                             }
                         }
                     }
@@ -1740,7 +1954,7 @@ class RemoteSessionClient(
         lastSyncedClipboardText = text
         runCatching {
             val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("InterDesk", text))
+            cm?.setPrimaryClip(ClipData.newPlainText("ArcDeck", text))
         }
         showToast("已拉取远端剪贴板到本机")
     }
@@ -1905,15 +2119,20 @@ class RemoteSessionClient(
         expectedIdentity: RemoteDeviceCertificateIdentity?
     ): TlsFramedConnection = when (target) {
         is RemoteSessionTarget.Lan -> {
-            // Fast 3s LAN dial timeout when a WAN fallback route exists so leaving home Wi-Fi fails over rapidly
+            // Fast dial timeout during host-update polling (2.5s) or when a WAN fallback route exists (3s)
             val hasWanFallback = purpose == SecureChannelPurpose.CONTROL &&
                 target.fallbackPublicId.filter { it.isDigit() }.length == 10
+            val dialTimeoutMs = when {
+                isHostUpdating && purpose == SecureChannelPurpose.CONTROL -> 2_500
+                hasWanFallback -> 3_000
+                else -> 10_000
+            }
             TlsFramedConnection.connect(
                 host = target.host,
                 port = if (purpose == SecureChannelPurpose.CONTROL) target.port else purpose.defaultPort,
                 purpose = purpose,
                 expectedIdentity = expectedIdentity,
-                timeoutMs = if (hasWanFallback) 3_000 else 10_000
+                timeoutMs = dialTimeoutMs
             )
         }
         is RemoteSessionTarget.WanRelay -> {
@@ -1924,7 +2143,8 @@ class RemoteSessionClient(
                 SecureChannelPurpose.CLIPBOARD -> RelayPurpose.CLIPBOARD
                 SecureChannelPurpose.AUDIO -> RelayPurpose.AUDIO_TCP
             }
-            val tunnel = wanRegistry.openRelayTunnel(target.publicId, relayPurpose)
+            val relayTimeoutMs = if (isHostUpdating && purpose == SecureChannelPurpose.CONTROL) 5_000L else 10_000L
+            val tunnel = wanRegistry.openRelayTunnel(target.publicId, relayPurpose, timeoutMs = relayTimeoutMs)
             TlsFramedConnection.connect(
                 host = "127.0.0.1",
                 port = tunnel.localPort,
@@ -2375,8 +2595,9 @@ class RemoteSessionClient(
     }
 
     fun restartRemoteComputer() {
+        pendingHostRebootArmedUntilMs = SystemClock.elapsedRealtime() + 20_000L
         controlConn?.sendFireAndForget(ControlCommandEncoder.restartComputer())
-        showToast("已发送重启指令")
+        showToast("已发送重启指令，重启期间将自动等待重连")
     }
 
     fun shutdownRemoteComputer() {
@@ -2441,5 +2662,9 @@ class RemoteSessionClient(
                 )
             )
         }
+    }
+
+    companion object {
+        private const val HOST_UPDATE_WAIT_TIMEOUT_MS = 120_000L
     }
 }

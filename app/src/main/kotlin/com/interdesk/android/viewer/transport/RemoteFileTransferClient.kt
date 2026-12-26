@@ -98,7 +98,7 @@ class RemoteFileTransferClient(private val context: Context) {
     val downloadsDir: File
         get() {
             val ext = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: appContext.filesDir
-            return File(ext, "InterDesk").apply { mkdirs() }
+            return File(ext, "ArcDeck").apply { mkdirs() }
         }
 
     fun attach(

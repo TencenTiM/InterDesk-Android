@@ -548,7 +548,7 @@ class UdpVideoFrameAssembler {
     fun ingest(metadata: SecureUdpPacketMetadata, payload: ByteArray): AssembledUdpVideoFrame? {
         val frameId = metadata.frameId
         val totalSlices = metadata.totalSlices.toInt()
-        if (frameId <= 0 || metadata.codecFlag > 7u || totalSlices <= 0 || totalSlices > 4096) {
+        if (frameId <= 0 || VideoCodecFlag.fromRaw(metadata.codecFlag) == null || totalSlices <= 0 || totalSlices > 4096) {
             return null
         }
         if (maxFrameId >= 0 && frameId < maxFrameId - 24) return null

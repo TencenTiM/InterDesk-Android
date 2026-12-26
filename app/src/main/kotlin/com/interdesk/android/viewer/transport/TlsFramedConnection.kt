@@ -192,7 +192,7 @@ class TlsFramedConnection private constructor(
                 val params = created.sslParameters
                 params.serverNames = listOf(SNIHostName(purpose.targetHost))
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    params.applicationProtocols = arrayOf(purpose.alpn)
+                    params.applicationProtocols = purpose.supportedAlpns
                 }
                 created.sslParameters = params
                 created.enabledProtocols = created.supportedProtocols.filter {

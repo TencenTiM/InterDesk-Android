@@ -653,7 +653,7 @@ private fun EmptyDeviceState(
                     color = InterDeskTextPrimary
                 )
                 Text(
-                    text = "请确认被控端 InterDesk 已启动并与本机处于同一局域网，或切换到「快速连接」手动连接。",
+                    text = "请确认被控端 ArcDeck 已启动并与本机处于同一局域网，或切换到「快速连接」手动连接。",
                     fontSize = 12.5.sp,
                     color = InterDeskTextSecondary,
                     textAlign = TextAlign.Center

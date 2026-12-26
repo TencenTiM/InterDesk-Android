@@ -78,7 +78,7 @@ object DeviceCertificateInspector {
         }
 
         val deviceId = extractDeviceIdExtension(derData)
-            ?: throw InterDeskProtocolException.CertificateInvalid("证书缺少或无法解析 IntraDesk DeviceId 扩展。")
+            ?: throw InterDeskProtocolException.CertificateInvalid("证书缺少或无法解析 ArcDeck DeviceId 扩展。")
         if (!isValidDeviceId(deviceId)) {
             throw InterDeskProtocolException.CertificateInvalid("证书内 DeviceId 格式无效：$deviceId")
         }
